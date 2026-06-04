@@ -3,14 +3,13 @@
 # Build a self-contained, double-click-to-run macOS .app for the
 # StoreHub LAN Thermal Printer Simulator (the virtual ESC/POS printer).
 #
-# Target: Apple Silicon (arm64). The RESULT needs no Rust and no dependencies
-# to run — only this build step needs the Rust toolchain.
+# Target: universal (Apple Silicon arm64 + Intel x86_64). The RESULT needs no
+# Rust and no dependencies to run — only this build step needs the Rust
+# toolchain, with both targets installed:
+#     rustup target add x86_64-apple-darwin
 #
 # The build includes whatever is checked out in the working tree (currently the
 # local "raster-strip-tearing" fix).
-#
-# Want Intel support too? Run once: rustup target add x86_64-apple-darwin
-# then build both targets and merge the two binaries with `lipo`.
 #
 # Usage:  bash packaging/build-app.sh
 #
@@ -21,9 +20,11 @@ ROOT="$(pwd)"
 APPNAME="StoreHub LAN Thermal Printer Simulator"
 APP="$ROOT/dist/$APPNAME.app"
 ARM="$ROOT/target/aarch64-apple-darwin/release/escpresso"
+X86="$ROOT/target/x86_64-apple-darwin/release/escpresso"
 
-echo "==> Compiling release binary (arm64)"
+echo "==> Compiling release binaries (arm64 + x86_64)"
 cargo build --release --target aarch64-apple-darwin
+cargo build --release --target x86_64-apple-darwin
 
 echo "==> Ensuring app icon exists"
 if [ ! -f "$ROOT/packaging/AppIcon.icns" ] || \
@@ -34,7 +35,7 @@ fi
 echo "==> Assembling $APPNAME.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$ARM" "$APP/Contents/MacOS/escpresso"
+lipo -create -output "$APP/Contents/MacOS/escpresso" "$ARM" "$X86"
 chmod +x "$APP/Contents/MacOS/escpresso"
 cp "$ROOT/packaging/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/packaging/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
@@ -51,8 +52,6 @@ ZIP="$ROOT/dist/StoreHub-LAN-Thermal-Printer-Simulator.zip"
 rm -rf "$STAGE" "$ZIP"
 mkdir -p "$STAGE"
 cp -R "$APP" "$STAGE/"
-cp "$ROOT/packaging/First-Run.command" "$STAGE/"
-chmod +x "$STAGE/First-Run.command"
 cp "$ROOT/packaging/README-team.txt" "$STAGE/README.txt"
 ( cd "$ROOT/dist" && ditto -c -k --sequesterRsrc --keepParent "$APPNAME" "StoreHub-LAN-Thermal-Printer-Simulator.zip" )
 

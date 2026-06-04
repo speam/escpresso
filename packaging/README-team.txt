@@ -1,30 +1,34 @@
 StoreHub LAN Thermal Printer Simulator (internal)
-=====================================
+=================================================
 
-A virtual ESC/POS thermal-receipt printer for testing POS / Kiosk printing
-without real hardware. It opens a preview window and listens on TCP port 9100;
-any print job sent to <this-machine-ip>:9100 renders live in the window.
+A virtual ESC/POS thermal printer that runs on a Mac. Point your POS at it like
+a real LAN printer — the receipt shows up on screen instead of paper. Universal
+build: runs on both Apple Silicon and Intel Macs. No Rust, no install needed.
 
-The window title and the top bar show the exact IP a POS on the same network
-will discover, e.g. "StoreHub LAN Thermal Printer Simulator — 192.168.1.23:9100".
+Requirement: the Mac and the POS must be on the same Wi-Fi / LAN.
 
-No installation, no Rust, no dependencies required to run. For Apple Silicon
-Macs (M1/M2/M3/...). Includes the local raster-strip-tearing fix.
+FIRST-TIME OPEN (do this once)
+------------------------------
+macOS blocks apps downloaded from chat/web ("damaged / can't be opened") until
+you clear the quarantine flag. This app isn't Apple-notarized, so do this once:
 
-HOW TO RUN
-----------
-1. Double-click "First-Run.command".
-   It clears the macOS download-quarantine flag and launches the app.
-   - If macOS says "cannot verify the developer", right-click the file ->
-     Open -> Open. You only need to do this once.
-2. A preview window opens; read the IP:port from its title bar and point your
-   POS / Kiosk printer setting at that address.
-3. (Optional) Drag "StoreHub LAN Thermal Printer Simulator.app" into your Applications folder.
+  1. Open Terminal  (press Cmd-Space, type "Terminal", press Enter).
+  2. Type this, WITH a space at the end:   xattr -cr
+  3. Drag the app "StoreHub LAN Thermal Printer Simulator.app" from Finder into
+     the Terminal window — its path fills in automatically.
+  4. Press Enter.
+  5. Double-click the app — it opens normally now (and every time after).
 
-After the first run you can just double-click the app directly.
+USE IT
+------
+  - The window's title bar shows this Mac's address, e.g.
+    "StoreHub LAN Thermal Printer Simulator - 192.168.0.104:9100".
+  - On the POS, add it like a normal LAN printer using that IP and port 9100.
+  - Print a receipt / kitchen docket -> it appears in the window instantly.
 
 NOTES
 -----
-- Listens on 0.0.0.0:9100, i.e. reachable from your LAN, so a device on the
-  same Wi-Fi can print to it.
-- Based on the open-source escpresso (MIT). github.com/jflaflamme/escpresso
+  - Drag the app into your Applications folder to keep it.
+  - If nothing prints: check the Mac and POS are on the same Wi-Fi, and that the
+    IP matches the title bar (it can change when the Mac reconnects to Wi-Fi).
+  - Based on the open-source escpresso (MIT). github.com/jflaflamme/escpresso
