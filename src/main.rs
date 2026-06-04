@@ -1,3 +1,7 @@
+// objc 0.2's class!/msg_send! macros emit a `cargo-clippy` cfg that newer
+// rustc flags as unexpected; the warning is harmless, silence it.
+#![allow(unexpected_cfgs)]
+
 use anyhow::Result;
 use codepage_437::{BorrowFromCp437, CP437_CONTROL};
 use eframe::egui;
@@ -1747,18 +1751,152 @@ impl AppState {
     }
 }
 
+/// Pick the LAN IPv4 a POS on the same network actually discovers for this
+/// printer, by enumerating interface addresses from `ifconfig` and choosing a
+/// private address, preferring 192.168/16, then 10/8, then 172.16/12.
+///
+/// We deliberately do NOT use the "UDP connect to a public host" trick: with a
+/// split-tunnel corporate VPN (e.g. corplink) the route to the internet can
+/// leave via the VPN, yielding a 100.64/10 (CGNAT) address no POS can reach —
+/// while the real LAN address sits on en0/Wi-Fi.
+fn lan_ip_from_ifconfig() -> Option<String> {
+    let output = std::process::Command::new("ifconfig").output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut best: Option<(u8, String)> = None;
+    for line in text.lines() {
+        let rest = match line.trim().strip_prefix("inet ") {
+            Some(r) => r,
+            None => continue,
+        };
+        let ip = match rest.split_whitespace().next() {
+            Some(s) => s.to_string(),
+            None => continue,
+        };
+        let octets: Vec<u8> = ip.split('.').filter_map(|s| s.parse().ok()).collect();
+        if octets.len() != 4 {
+            continue;
+        }
+        let (a, b) = (octets[0], octets[1]);
+        let pri = match (a, b) {
+            _ if a == 127 => continue,                            // loopback
+            _ if a == 169 && b == 254 => continue,                // link-local
+            _ if a == 100 && (64..=127).contains(&b) => continue, // CGNAT / VPN / Tailscale
+            (192, 168) => 0u8,
+            (10, _) => 1,
+            (172, x) if (16..=31).contains(&x) => 2,
+            _ => continue, // not a private LAN address
+        };
+        if best.as_ref().map_or(true, |(p, _)| pri < *p) {
+            best = Some((pri, ip));
+        }
+    }
+    best.map(|(_, ip)| ip)
+}
+
+/// The LAN IP shown in the UI. Falls back to the OS default-route source
+/// address only if no private LAN address is found.
+fn detect_lan_ip() -> Option<String> {
+    if let Some(ip) = lan_ip_from_ifconfig() {
+        return Some(ip);
+    }
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    if ip.is_loopback() {
+        None
+    } else {
+        Some(ip.to_string())
+    }
+}
+
+/// Load the bundled AppIcon.icns into a retained NSImage*. Returns 0 on failure.
+///
+/// eframe/winit on macOS keeps resetting the *running* app's Dock tile to a
+/// default icon, so the bundle's CFBundleIconFile never shows while running.
+/// We load the icon once here and re-apply it every frame (see apply_dock_icon).
+#[cfg(target_os = "macos")]
+fn load_app_icon() -> usize {
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+
+    // <bundle>/Contents/MacOS/escpresso -> <bundle>/Contents/Resources/AppIcon.icns
+    let icns = match std::env::current_exe() {
+        Ok(exe) => exe
+            .parent()
+            .and_then(|macos| macos.parent())
+            .map(|contents| contents.join("Resources").join("AppIcon.icns")),
+        Err(_) => return 0,
+    };
+    let icns = match icns {
+        Some(p) if p.exists() => p,
+        _ => return 0,
+    };
+    let path = match icns.to_str() {
+        Some(s) => s,
+        None => return 0,
+    };
+    let cstr = match std::ffi::CString::new(path) {
+        Ok(c) => c,
+        Err(_) => return 0,
+    };
+    unsafe {
+        let ns_path: *mut Object =
+            msg_send![class!(NSString), stringWithUTF8String: cstr.as_ptr()];
+        if ns_path.is_null() {
+            return 0;
+        }
+        let image: *mut Object = msg_send![class!(NSImage), alloc];
+        let image: *mut Object = msg_send![image, initWithContentsOfFile: ns_path];
+        if image.is_null() {
+            return 0;
+        }
+        // Retain for the whole process lifetime; re-applied every frame.
+        let _: *mut Object = msg_send![image, retain];
+        image as usize
+    }
+}
+
+/// Re-assert the Dock icon. Cheap (one objc call, no disk I/O); called every
+/// frame to beat winit, which otherwise resets the Dock tile to a default icon.
+#[cfg(target_os = "macos")]
+fn apply_dock_icon(image_ptr: usize) {
+    if image_ptr == 0 {
+        return;
+    }
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+    unsafe {
+        let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![app, setApplicationIconImage: image_ptr as *mut Object];
+    }
+}
+
 struct VirtualEscPosApp {
     state: AppState,
+    /// Primary LAN IP, shown in the UI so the address a POS finds is visible.
+    lan_ip: String,
+    /// Retained NSImage* for the Dock icon, re-applied every frame because winit
+    /// keeps resetting the running app's Dock tile to a default icon.
+    #[cfg(target_os = "macos")]
+    dock_icon_ptr: usize,
 }
 
 impl VirtualEscPosApp {
     fn new(_cc: &eframe::CreationContext, state: AppState) -> Self {
-        Self { state }
+        Self {
+            state,
+            lan_ip: detect_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string()),
+            #[cfg(target_os = "macos")]
+            dock_icon_ptr: load_app_icon(),
+        }
     }
 }
 
 impl eframe::App for VirtualEscPosApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // winit resets the Dock tile every frame; re-assert our icon each frame.
+        #[cfg(target_os = "macos")]
+        apply_dock_icon(self.dock_icon_ptr);
         ctx.request_repaint();
 
         // Force light mode, ignoring OS dark mode
@@ -1786,6 +1924,7 @@ impl eframe::App for VirtualEscPosApp {
 
         let mut current_paper_size = *self.state.paper_size.lock().unwrap();
         let mut paper_size_changed = false;
+        let lan_ip = self.lan_ip.clone();
 
         egui::TopBottomPanel::top("menu_bar")
             .frame(
@@ -1891,7 +2030,11 @@ impl eframe::App for VirtualEscPosApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.colored_label(
                             egui::Color32::DARK_GRAY,
-                            format!("{}cpl | :9100", current_paper_size.chars_per_line()),
+                            format!(
+                                "{}cpl  |  {}:9100",
+                                current_paper_size.chars_per_line(),
+                                lan_ip
+                            ),
                         );
                     });
                 });
@@ -1946,7 +2089,7 @@ impl eframe::App for VirtualEscPosApp {
                                             ui.add_space(10.0);
                                             ui.colored_label(
                                                 egui::Color32::GRAY,
-                                                "Send print job to port 9100",
+                                                format!("Send print jobs to {}:9100", lan_ip),
                                             );
                                             if paper_size_changed {
                                                 ui.add_space(5.0);
@@ -2494,6 +2637,11 @@ async fn handle_client(
 }
 
 fn main() -> Result<()> {
+    // Self-check: `escpresso --lan-ip` prints the detected LAN IP and exits.
+    if std::env::args().any(|a| a == "--lan-ip") {
+        println!("{}", detect_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string()));
+        return Ok(());
+    }
     let debug = std::env::var("DEBUG").is_ok();
     let state = AppState::new();
     let state_clone = state.clone();
@@ -2538,15 +2686,19 @@ fn main() -> Result<()> {
     });
 
     let default_width = PaperSize::Size80mm.width_px();
+    let lan_ip = detect_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([default_width + 40.0, 800.0]) // Receipt width + padding
-            .with_title("escpresso"),
+            .with_title(format!(
+                "StoreHub LAN Thermal Printer Simulator   —   {}:9100",
+                lan_ip
+            )),
         ..Default::default()
     };
 
     eframe::run_native(
-        "escpresso",
+        "StoreHub LAN Thermal Printer Simulator",
         options,
         Box::new(move |cc| Ok(Box::new(VirtualEscPosApp::new(cc, state)))),
     )

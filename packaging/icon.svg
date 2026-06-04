@@ -1,0 +1,29 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="80" y1="80" x2="944" y2="944" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FF9F45"/>
+      <stop offset="1" stop-color="#F1530A"/>
+    </linearGradient>
+  </defs>
+
+  <!-- StoreHub-orange squircle background (with macOS-style padding) -->
+  <rect x="80" y="80" width="864" height="864" rx="192" ry="192" fill="url(#bg)"/>
+
+  <!-- Receipt paper emerging from the printer -->
+  <rect x="372" y="250" width="280" height="330" rx="16" fill="#FFFFFF"/>
+  <!-- Printed lines on the receipt -->
+  <rect x="410" y="308" width="204" height="24" rx="12" fill="#F1530A"/>
+  <rect x="410" y="352" width="204" height="16" rx="8" fill="#FFB488"/>
+  <rect x="410" y="386" width="140" height="16" rx="8" fill="#FFB488"/>
+  <rect x="410" y="420" width="204" height="16" rx="8" fill="#FFB488"/>
+  <rect x="410" y="454" width="110" height="16" rx="8" fill="#FFB488"/>
+
+  <!-- Printer body (in front of the paper) -->
+  <rect x="297" y="500" width="430" height="224" rx="48" fill="#FFFFFF"/>
+  <!-- Paper exit slot -->
+  <rect x="345" y="512" width="334" height="24" rx="12" fill="#C9450A"/>
+  <!-- Control strip / button -->
+  <rect x="335" y="650" width="150" height="24" rx="12" fill="#FFD8BE"/>
+  <!-- Online indicator (server is listening) -->
+  <circle cx="672" cy="662" r="20" fill="#34C759"/>
+</svg>
