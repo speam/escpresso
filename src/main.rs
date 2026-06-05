@@ -7,6 +7,7 @@ use codepage_437::{BorrowFromCp437, CP437_CONTROL};
 use eframe::egui;
 use encoding_rs::Encoding;
 use qrcode::{Color as QrColor, QrCode};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -1840,8 +1841,7 @@ fn load_app_icon() -> usize {
         Err(_) => return 0,
     };
     unsafe {
-        let ns_path: *mut Object =
-            msg_send![class!(NSString), stringWithUTF8String: cstr.as_ptr()];
+        let ns_path: *mut Object = msg_send![class!(NSString), stringWithUTF8String: cstr.as_ptr()];
         if ns_path.is_null() {
             return 0;
         }
@@ -1879,15 +1879,53 @@ struct VirtualEscPosApp {
     /// keeps resetting the running app's Dock tile to a default icon.
     #[cfg(target_os = "macos")]
     dock_icon_ptr: usize,
+    /// Screenshot/export settings (persisted across runs when "remember" is on).
+    shot: ScreenshotSettings,
+    /// Whether the screenshot settings popover is open.
+    show_shot_settings: bool,
+    /// Set by the toolbar/popover buttons; the capture runs at end of `update`.
+    pending_capture: bool,
+    /// Receipt content metrics recorded each frame from the live ScrollArea,
+    /// used to size the off-screen render and crop the visible range.
+    last_content_h: f32,
+    last_scroll_y: f32,
+    last_view_h: f32,
+    /// Name of the most recently saved file, shown in the popover.
+    last_saved: Option<String>,
+    /// Transient status/error message for the popover.
+    shot_status: Option<String>,
+    /// glow context from eframe, used for off-screen rendering.
+    gl: Option<Arc<eframe::glow::Context>>,
+    /// Dedicated egui context for off-screen receipt rendering (font atlas cached).
+    offscreen: Option<egui::Context>,
+    /// egui_glow painter bound to `gl`, lazily created and reused across captures.
+    shot_painter: Option<egui_glow::Painter>,
+    /// Automation hook: when ESCPRESSO_AUTOSHOT is set, auto-save a PNG once a
+    /// receipt has arrived (lets a script turn ESC/POS input into an image file).
+    autoshot: bool,
+    autoshot_fired: bool,
 }
 
 impl VirtualEscPosApp {
-    fn new(_cc: &eframe::CreationContext, state: AppState) -> Self {
+    fn new(cc: &eframe::CreationContext, state: AppState) -> Self {
         Self {
             state,
             lan_ip: detect_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string()),
             #[cfg(target_os = "macos")]
             dock_icon_ptr: load_app_icon(),
+            shot: ScreenshotSettings::load(),
+            show_shot_settings: false,
+            pending_capture: false,
+            last_content_h: 0.0,
+            last_scroll_y: 0.0,
+            last_view_h: 0.0,
+            last_saved: None,
+            shot_status: None,
+            gl: cc.gl.clone(),
+            offscreen: None,
+            shot_painter: None,
+            autoshot: std::env::var_os("ESCPRESSO_AUTOSHOT").is_some(),
+            autoshot_fired: false,
         }
     }
 }
@@ -1898,6 +1936,11 @@ impl eframe::App for VirtualEscPosApp {
         #[cfg(target_os = "macos")]
         apply_dock_icon(self.dock_icon_ptr);
         ctx.request_repaint();
+
+        // Cmd+S / Ctrl+S saves the receipt as a PNG using the current settings.
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
+            self.pending_capture = true;
+        }
 
         // Force light mode, ignoring OS dark mode
         ctx.set_visuals(egui::Visuals::light());
@@ -1925,6 +1968,8 @@ impl eframe::App for VirtualEscPosApp {
         let mut current_paper_size = *self.state.paper_size.lock().unwrap();
         let mut paper_size_changed = false;
         let lan_ip = self.lan_ip.clone();
+        // Captured rect of the gear button so the popover can anchor under it.
+        let mut gear_rect: Option<egui::Rect> = None;
 
         egui::TopBottomPanel::top("menu_bar")
             .frame(
@@ -2036,6 +2081,17 @@ impl eframe::App for VirtualEscPosApp {
                                 lan_ip
                             ),
                         );
+                        ui.separator();
+                        // Gear toggles the screenshot settings popover (shows active).
+                        let gear = shot_icon_toggle(ui, "\u{2699}", self.show_shot_settings);
+                        if gear.clicked() {
+                            self.show_shot_settings = !self.show_shot_settings;
+                        }
+                        gear_rect = Some(gear.rect);
+                        // One-click Save PNG (primary), uses current settings.
+                        if shot_primary_button(ui, "Save PNG").clicked() {
+                            self.pending_capture = true;
+                        }
                     });
                 });
             });
@@ -2060,7 +2116,6 @@ impl eframe::App for VirtualEscPosApp {
 
                 // Fixed width scroll area matching 80mm receipt paper
                 let printer_width_px = current_paper_size.width_px();
-                let printer_chars_per_line = current_paper_size.chars_per_line();
 
                 // Center the receipt area horizontally
                 ui.vertical_centered(|ui| {
@@ -2072,7 +2127,7 @@ impl eframe::App for VirtualEscPosApp {
                         .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(200)))
                         .inner_margin(0.0)
                         .show(ui, |ui| {
-                            egui::ScrollArea::vertical()
+                            let scroll_out = egui::ScrollArea::vertical()
                                 .auto_shrink([false; 2])
                                 .max_height(ui.available_height())
                                 .show(ui, |ui| {
@@ -2104,249 +2159,51 @@ impl eframe::App for VirtualEscPosApp {
                                         });
                                     }
 
-                                    // PM2 sends a receipt as many 24-dot-tall GS v 0 strips.
-                                    // egui's default item_spacing.y inserts a gap between each
-                                    // strip, tearing the stacked image. Strips must butt together.
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    for element in elements.iter() {
-                                        match element {
-                                            ReceiptElement::Text {
-                                                content,
-                                                bold,
-                                                underline,
-                                                double_width,
-                                                double_height,
-                                                inverted,
-                                                alignment,
-                                                density,
-                                                offset,
-                                                left_margin,
-                                                character_spacing,
-                                                double_strike,
-                                                font,
-                                                print_area_width,
-                                            } => {
-                                                let mut job = egui::text::LayoutJob::default();
-
-                                                // Use print_area_width (GS W) for content sizing
-                                                // when set, otherwise fall back to full printer width
-                                                let effective_width = if *print_area_width > 0 {
-                                                    *print_area_width as f32
-                                                } else {
-                                                    printer_width_px
-                                                };
-
-                                                // Calculate font size to fit chars per line
-                                                // Measure actual monospace advance width ratio
-                                                let char_width =
-                                                    effective_width / printer_chars_per_line as f32;
-                                                let ref_size = 20.0_f32;
-                                                let ref_galley = ui.fonts(|f| {
-                                                    f.layout_job(
-                                                        egui::text::LayoutJob::simple_singleline(
-                                                            "M".to_string(),
-                                                            egui::FontId::monospace(ref_size),
-                                                            egui::Color32::BLACK,
-                                                        ),
-                                                    )
-                                                });
-                                                let mono_ratio = ref_galley.size().x / ref_size;
-                                                let base_font_size = char_width / mono_ratio;
-
-                                                // Apply font selection (Font B is ~75% of Font A size)
-                                                let font_multiplier = match font {
-                                                    1 => 0.75, // Font B - smaller
-                                                    2 => 0.65, // Font C - even smaller (if used)
-                                                    _ => 1.0,  // Font A - standard
-                                                };
-
-                                                let mut size = base_font_size * font_multiplier;
-                                                if *double_width || *double_height {
-                                                    size = base_font_size * font_multiplier * 1.5;
-                                                }
-
-                                                // Always use monospace for consistent character widths
-                                                // ESC/POS printers use fixed-width fonts
-                                                // Bold will be rendered by egui's text rendering (stroke weight)
-                                                let font_id = egui::FontId::monospace(size);
-
-                                                // Apply bold, double-strike, and density
-                                                let color = if *inverted {
-                                                    egui::Color32::WHITE
-                                                } else {
-                                                    // Bold or double-strike makes text darker
-                                                    if *bold || *double_strike {
-                                                        egui::Color32::BLACK
-                                                    } else {
-                                                        match density {
-                                                            0 => egui::Color32::LIGHT_GRAY,
-                                                            1 => egui::Color32::GRAY,
-                                                            2 => egui::Color32::DARK_GRAY,
-                                                            _ => egui::Color32::BLACK, // 3-8: normal black
-                                                        }
-                                                    }
-                                                };
-
-                                                let bg_color = if *inverted {
-                                                    egui::Color32::BLACK
-                                                } else {
-                                                    egui::Color32::TRANSPARENT
-                                                };
-
-                                                // Apply character spacing (ESC SP)
-                                                let extra_letter_spacing =
-                                                    *character_spacing as f32;
-
-                                                job.append(
-                                                    content,
-                                                    0.0,
-                                                    egui::TextFormat {
-                                                        font_id,
-                                                        color,
-                                                        background: bg_color,
-                                                        underline: if *underline {
-                                                            egui::Stroke::new(1.0, color)
-                                                        } else {
-                                                            egui::Stroke::NONE
-                                                        },
-                                                        extra_letter_spacing,
-                                                        ..Default::default()
-                                                    },
-                                                );
-
-                                                let galley = ui.fonts(|f| f.layout_job(job));
-
-                                                // Allocate full width for 80mm receipt paper
-                                                let line_height = galley.size().y;
-
-                                                let (rect, _) = ui.allocate_exact_size(
-                                                    egui::vec2(printer_width_px, line_height),
-                                                    egui::Sense::hover(),
-                                                );
-
-                                                // Apply left margin (GS L)
-                                                let margin_offset = *left_margin as f32;
-
-                                                // Center the printable area within the paper
-                                                let area_offset = if *print_area_width > 0 {
-                                                    (printer_width_px - *print_area_width as f32)
-                                                        / 2.0
-                                                } else {
-                                                    0.0
-                                                };
-
-                                                // Calculate base position from alignment
-                                                // All alignments use area_offset so content
-                                                // stays within the GS W print area
-                                                let base_x = match alignment {
-                                                    Alignment::Left => {
-                                                        rect.left() + area_offset + margin_offset
-                                                    }
-                                                    Alignment::Center => {
-                                                        rect.left()
-                                                            + area_offset
-                                                            + margin_offset
-                                                            + (effective_width
-                                                                - galley.size().x
-                                                                - margin_offset)
-                                                                / 2.0
-                                                    }
-                                                    Alignment::Right => {
-                                                        rect.left() + area_offset + effective_width
-                                                            - galley.size().x
-                                                    }
-                                                };
-
-                                                // Apply horizontal offset (from ESC $ / ESC \ commands)
-                                                // Offset is in pixels, add to base position
-                                                let final_x = if *offset > 0 {
-                                                    rect.left() + margin_offset + *offset as f32
-                                                } else {
-                                                    base_x
-                                                };
-
-                                                let pos = egui::pos2(final_x, rect.top());
-
-                                                ui.painter().galley(pos, galley, color);
-                                            }
-                                            ReceiptElement::RasterImage {
-                                                width,
-                                                height,
-                                                data,
-                                                offset,
-                                                density,
-                                                alignment,
-                                                bytes_per_line,
-                                                print_area_width,
-                                            } => {
-                                                render_raster_image(
-                                                    ui,
-                                                    *width,
-                                                    *height,
-                                                    data,
-                                                    *offset,
-                                                    *density,
-                                                    alignment,
-                                                    printer_width_px,
-                                                    *bytes_per_line,
-                                                    *print_area_width,
-                                                );
-                                            }
-                                            ReceiptElement::QrCode {
-                                                data,
-                                                size,
-                                                alignment,
-                                                offset,
-                                                print_area_width,
-                                            } => {
-                                                render_qr_code(
-                                                    ui,
-                                                    data,
-                                                    *size,
-                                                    alignment,
-                                                    *offset,
-                                                    *print_area_width,
-                                                    printer_width_px,
-                                                );
-                                            }
-                                            ReceiptElement::PaperCut { cut_type } => {
-                                                ui.separator();
-                                                ui.horizontal(|ui| {
-                                                    ui.label("✂");
-                                                    ui.strong(format!("PAPER CUT: {}", cut_type));
-                                                });
-                                                ui.separator();
-                                            }
-                                            ReceiptElement::CashDrawer {
-                                                pin,
-                                                on_time,
-                                                off_time,
-                                            } => {
-                                                ui.separator();
-                                                ui.horizontal(|ui| {
-                                                    ui.label("💰");
-                                                    ui.strong("CASH DRAWER OPEN");
-                                                });
-                                                ui.label(format!(
-                                                    "Pin: {}  On: {}ms  Off: {}ms",
-                                                    pin,
-                                                    *on_time as u32 * 2,
-                                                    *off_time as u32 * 2
-                                                ));
-                                                ui.separator();
-                                            }
-                                            ReceiptElement::Separator => {
-                                                ui.add_space(4.0);
-                                            }
-                                            ReceiptElement::FormFeed => {
-                                                // Don't add artificial spacing - only show protocol breaks
-                                            }
-                                        }
-                                    }
+                                    paint_receipt_contents(ui, &elements, current_paper_size);
                                 });
+                            // Record receipt metrics for the off-screen screenshot renderer.
+                            self.last_content_h = scroll_out.content_size.y;
+                            self.last_scroll_y = scroll_out.state.offset.y;
+                            self.last_view_h = scroll_out.inner_rect.height();
                         });
                 });
             });
+
+        // Screenshot settings popover: a bubble anchored directly under the gear.
+        if self.show_shot_settings {
+            if let Some(rect) = gear_rect {
+                const POPOVER_W: f32 = 330.0;
+                let right = rect.right().max(POPOVER_W + 8.0);
+                let pos = egui::pos2(right - POPOVER_W, rect.bottom() + 6.0);
+                egui::Area::new(egui::Id::new("shot_popover"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(pos)
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(&ctx.style())
+                            .inner_margin(egui::Margin::same(14.0))
+                            .rounding(egui::Rounding::same(10.0))
+                            .show(ui, |ui| {
+                                ui.set_width(POPOVER_W);
+                                self.screenshot_settings_ui(ui);
+                            });
+                    });
+            }
+        }
+
+        // Automation hook: auto-capture once a receipt is present.
+        if self.autoshot && !self.autoshot_fired && !self.state.elements.lock().unwrap().is_empty()
+        {
+            self.autoshot_fired = true;
+            self.pending_capture = true;
+        }
+
+        // Run a requested capture after the central panel has rendered this frame,
+        // so the recorded receipt height/offset are current.
+        if self.pending_capture {
+            self.pending_capture = false;
+            self.save_capture();
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -2639,7 +2496,10 @@ async fn handle_client(
 fn main() -> Result<()> {
     // Self-check: `escpresso --lan-ip` prints the detected LAN IP and exits.
     if std::env::args().any(|a| a == "--lan-ip") {
-        println!("{}", detect_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string()));
+        println!(
+            "{}",
+            detect_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string())
+        );
         return Ok(());
     }
     let debug = std::env::var("DEBUG").is_ok();
@@ -2703,4 +2563,1000 @@ fn main() -> Result<()> {
         Box::new(move |cc| Ok(Box::new(VirtualEscPosApp::new(cc, state)))),
     )
     .map_err(|e| anyhow::anyhow!("Failed to run app: {}", e))
+}
+
+/// Draw all receipt elements into `ui`. Shared by the live on-screen preview
+/// and the off-screen screenshot renderer so both produce identical output.
+fn paint_receipt_contents(ui: &mut egui::Ui, elements: &[ReceiptElement], paper_size: PaperSize) {
+    let printer_width_px = paper_size.width_px();
+    let printer_chars_per_line = paper_size.chars_per_line();
+    // PM2 sends a receipt as many 24-dot-tall GS v 0 strips.
+    // egui's default item_spacing.y inserts a gap between each
+    // strip, tearing the stacked image. Strips must butt together.
+    ui.spacing_mut().item_spacing.y = 0.0;
+    for element in elements.iter() {
+        match element {
+            ReceiptElement::Text {
+                content,
+                bold,
+                underline,
+                double_width,
+                double_height,
+                inverted,
+                alignment,
+                density,
+                offset,
+                left_margin,
+                character_spacing,
+                double_strike,
+                font,
+                print_area_width,
+            } => {
+                let mut job = egui::text::LayoutJob::default();
+
+                // Use print_area_width (GS W) for content sizing
+                // when set, otherwise fall back to full printer width
+                let effective_width = if *print_area_width > 0 {
+                    *print_area_width as f32
+                } else {
+                    printer_width_px
+                };
+
+                // Calculate font size to fit chars per line
+                // Measure actual monospace advance width ratio
+                let char_width = effective_width / printer_chars_per_line as f32;
+                let ref_size = 20.0_f32;
+                let ref_galley = ui.fonts(|f| {
+                    f.layout_job(egui::text::LayoutJob::simple_singleline(
+                        "M".to_string(),
+                        egui::FontId::monospace(ref_size),
+                        egui::Color32::BLACK,
+                    ))
+                });
+                let mono_ratio = ref_galley.size().x / ref_size;
+                let base_font_size = char_width / mono_ratio;
+
+                // Apply font selection (Font B is ~75% of Font A size)
+                let font_multiplier = match font {
+                    1 => 0.75, // Font B - smaller
+                    2 => 0.65, // Font C - even smaller (if used)
+                    _ => 1.0,  // Font A - standard
+                };
+
+                let mut size = base_font_size * font_multiplier;
+                if *double_width || *double_height {
+                    size = base_font_size * font_multiplier * 1.5;
+                }
+
+                // Always use monospace for consistent character widths
+                // ESC/POS printers use fixed-width fonts
+                // Bold will be rendered by egui's text rendering (stroke weight)
+                let font_id = egui::FontId::monospace(size);
+
+                // Apply bold, double-strike, and density
+                let color = if *inverted {
+                    egui::Color32::WHITE
+                } else {
+                    // Bold or double-strike makes text darker
+                    if *bold || *double_strike {
+                        egui::Color32::BLACK
+                    } else {
+                        match density {
+                            0 => egui::Color32::LIGHT_GRAY,
+                            1 => egui::Color32::GRAY,
+                            2 => egui::Color32::DARK_GRAY,
+                            _ => egui::Color32::BLACK, // 3-8: normal black
+                        }
+                    }
+                };
+
+                let bg_color = if *inverted {
+                    egui::Color32::BLACK
+                } else {
+                    egui::Color32::TRANSPARENT
+                };
+
+                // Apply character spacing (ESC SP)
+                let extra_letter_spacing = *character_spacing as f32;
+
+                job.append(
+                    content,
+                    0.0,
+                    egui::TextFormat {
+                        font_id,
+                        color,
+                        background: bg_color,
+                        underline: if *underline {
+                            egui::Stroke::new(1.0, color)
+                        } else {
+                            egui::Stroke::NONE
+                        },
+                        extra_letter_spacing,
+                        ..Default::default()
+                    },
+                );
+
+                let galley = ui.fonts(|f| f.layout_job(job));
+
+                // Allocate full width for 80mm receipt paper
+                let line_height = galley.size().y;
+
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(printer_width_px, line_height),
+                    egui::Sense::hover(),
+                );
+
+                // Apply left margin (GS L)
+                let margin_offset = *left_margin as f32;
+
+                // Center the printable area within the paper
+                let area_offset = if *print_area_width > 0 {
+                    (printer_width_px - *print_area_width as f32) / 2.0
+                } else {
+                    0.0
+                };
+
+                // Calculate base position from alignment
+                // All alignments use area_offset so content
+                // stays within the GS W print area
+                let base_x = match alignment {
+                    Alignment::Left => rect.left() + area_offset + margin_offset,
+                    Alignment::Center => {
+                        rect.left()
+                            + area_offset
+                            + margin_offset
+                            + (effective_width - galley.size().x - margin_offset) / 2.0
+                    }
+                    Alignment::Right => {
+                        rect.left() + area_offset + effective_width - galley.size().x
+                    }
+                };
+
+                // Apply horizontal offset (from ESC $ / ESC \ commands)
+                // Offset is in pixels, add to base position
+                let final_x = if *offset > 0 {
+                    rect.left() + margin_offset + *offset as f32
+                } else {
+                    base_x
+                };
+
+                let pos = egui::pos2(final_x, rect.top());
+
+                ui.painter().galley(pos, galley, color);
+            }
+            ReceiptElement::RasterImage {
+                width,
+                height,
+                data,
+                offset,
+                density,
+                alignment,
+                bytes_per_line,
+                print_area_width,
+            } => {
+                render_raster_image(
+                    ui,
+                    *width,
+                    *height,
+                    data,
+                    *offset,
+                    *density,
+                    alignment,
+                    printer_width_px,
+                    *bytes_per_line,
+                    *print_area_width,
+                );
+            }
+            ReceiptElement::QrCode {
+                data,
+                size,
+                alignment,
+                offset,
+                print_area_width,
+            } => {
+                render_qr_code(
+                    ui,
+                    data,
+                    *size,
+                    alignment,
+                    *offset,
+                    *print_area_width,
+                    printer_width_px,
+                );
+            }
+            ReceiptElement::PaperCut { cut_type } => {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("✂");
+                    ui.strong(format!("PAPER CUT: {}", cut_type));
+                });
+                ui.separator();
+            }
+            ReceiptElement::CashDrawer {
+                pin,
+                on_time,
+                off_time,
+            } => {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("💰");
+                    ui.strong("CASH DRAWER OPEN");
+                });
+                ui.label(format!(
+                    "Pin: {}  On: {}ms  Off: {}ms",
+                    pin,
+                    *on_time as u32 * 2,
+                    *off_time as u32 * 2
+                ));
+                ui.separator();
+            }
+            ReceiptElement::Separator => {
+                ui.add_space(4.0);
+            }
+            ReceiptElement::FormFeed => {
+                // Don't add artificial spacing - only show protocol breaks
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Screenshot / PNG export
+// ----------------------------------------------------------------------------
+// The receipt is drawn entirely with egui primitives (see paint_receipt_contents).
+// To export the WHOLE receipt — including parts scrolled out of view — we render
+// it once more into an off-screen GL framebuffer sized to the full content, then
+// read the pixels back and encode a PNG. This is resolution-independent and
+// pixel-identical to the on-screen preview.
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NamingPreset {
+    Timestamp,
+    Sequence,
+    Custom,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShotRange {
+    Full,
+    Visible,
+}
+
+/// User-configurable screenshot settings. Persisted to a small config file when
+/// `remember` is enabled.
+struct ScreenshotSettings {
+    dir: PathBuf,
+    preset: NamingPreset,
+    custom_template: String,
+    range: ShotRange,
+    scale: u32,
+    open_after: bool,
+    remember: bool,
+}
+
+impl Default for ScreenshotSettings {
+    fn default() -> Self {
+        Self {
+            dir: default_screenshot_dir(),
+            preset: NamingPreset::Timestamp,
+            custom_template: "{name}-{date}-{seq}".to_string(),
+            range: ShotRange::Full,
+            scale: 2,
+            open_after: true,
+            remember: true,
+        }
+    }
+}
+
+impl ScreenshotSettings {
+    /// The filename template currently in effect for the selected preset.
+    fn effective_template(&self) -> String {
+        match self.preset {
+            NamingPreset::Timestamp => "{name}-{date}-{time}".to_string(),
+            NamingPreset::Sequence => "{name}-{seq}".to_string(),
+            NamingPreset::Custom => self.custom_template.clone(),
+        }
+    }
+
+    fn config_path() -> Option<PathBuf> {
+        let home = std::env::var_os("HOME")?;
+        Some(
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("escpresso")
+                .join("screenshot.conf"),
+        )
+    }
+
+    fn load() -> Self {
+        let mut s = Self::default();
+        let Some(path) = Self::config_path() else {
+            return s;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return s;
+        };
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let (k, v) = (k.trim(), v.trim());
+            match k {
+                "dir" if !v.is_empty() => s.dir = PathBuf::from(v),
+                "preset" => {
+                    s.preset = match v {
+                        "sequence" => NamingPreset::Sequence,
+                        "custom" => NamingPreset::Custom,
+                        _ => NamingPreset::Timestamp,
+                    }
+                }
+                "template" => s.custom_template = v.to_string(),
+                "range" => {
+                    s.range = if v == "visible" {
+                        ShotRange::Visible
+                    } else {
+                        ShotRange::Full
+                    }
+                }
+                "scale" => s.scale = v.parse().unwrap_or(2).clamp(1, 4),
+                "open_after" => s.open_after = v == "true",
+                "remember" => s.remember = v == "true",
+                _ => {}
+            }
+        }
+        s
+    }
+
+    fn save(&self) {
+        let Some(path) = Self::config_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let preset = match self.preset {
+            NamingPreset::Timestamp => "timestamp",
+            NamingPreset::Sequence => "sequence",
+            NamingPreset::Custom => "custom",
+        };
+        let range = match self.range {
+            ShotRange::Full => "full",
+            ShotRange::Visible => "visible",
+        };
+        let text = format!(
+            "dir={}\npreset={}\ntemplate={}\nrange={}\nscale={}\nopen_after={}\nremember={}\n",
+            self.dir.display(),
+            preset,
+            self.custom_template,
+            range,
+            self.scale,
+            self.open_after,
+            self.remember,
+        );
+        let _ = std::fs::write(&path, text);
+    }
+}
+
+/// Default screenshot folder: ~/Desktop/escpresso/receipts.
+fn default_screenshot_dir() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join("Desktop").join("escpresso").join("receipts")
+}
+
+/// Replace the user's home prefix with `~` for a compact display path.
+fn shorten_path(p: &Path) -> String {
+    let s = p.display().to_string();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = home.to_string_lossy().to_string();
+        if let Some(rest) = s.strip_prefix(&home) {
+            return format!("~{rest}");
+        }
+    }
+    s
+}
+
+/// The token values available to filename templates at a given instant.
+struct NameVars {
+    name: String,
+    date: String,
+    time: String,
+    paper: String,
+}
+
+impl NameVars {
+    fn now(paper: PaperSize) -> Self {
+        let now = chrono::Local::now();
+        Self {
+            name: "receipt".to_string(),
+            date: now.format("%Y%m%d").to_string(),
+            time: now.format("%H%M%S").to_string(),
+            paper: paper.label().to_string(),
+        }
+    }
+}
+
+/// Replace path-unsafe characters with `-`.
+fn sanitize_filename(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Expand a filename template. `{seq}` becomes a zero-padded 4-digit number.
+fn render_template(tpl: &str, vars: &NameVars, seq: u32) -> String {
+    let out = tpl
+        .replace("{name}", &vars.name)
+        .replace("{date}", &vars.date)
+        .replace("{time}", &vars.time)
+        .replace("{paper}", &vars.paper)
+        .replace("{seq}", &format!("{seq:04}"));
+    let out = sanitize_filename(out.trim());
+    if out.is_empty() {
+        "receipt".to_string()
+    } else {
+        out
+    }
+}
+
+/// Expand all tokens except `{seq}` (used to derive a scan prefix/suffix).
+fn render_no_seq(part: &str, vars: &NameVars) -> String {
+    sanitize_filename(
+        &part
+            .replace("{name}", &vars.name)
+            .replace("{date}", &vars.date)
+            .replace("{time}", &vars.time)
+            .replace("{paper}", &vars.paper),
+    )
+}
+
+/// A template guarantees unique filenames only if it varies per save.
+fn template_has_unique_token(tpl: &str) -> bool {
+    tpl.contains("{seq}") || tpl.contains("{time}")
+}
+
+/// Next sequence number for a `{seq}` template, by scanning existing files in
+/// `dir` whose names match the template's fixed prefix/suffix. Returns 1 when the
+/// template has no `{seq}` token or nothing matches.
+fn next_sequence(dir: &Path, tpl: &str, vars: &NameVars) -> u32 {
+    let Some(pos) = tpl.find("{seq}") else {
+        return 1;
+    };
+    let prefix = render_no_seq(&tpl[..pos], vars);
+    let suffix = format!("{}.png", render_no_seq(&tpl[pos + 5..], vars));
+    let mut max = 0u32;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(mid) = name
+                .strip_prefix(&prefix)
+                .and_then(|m| m.strip_suffix(&suffix))
+            else {
+                continue;
+            };
+            if !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(n) = mid.parse::<u32>() {
+                    max = max.max(n);
+                }
+            }
+        }
+    }
+    max + 1
+}
+
+/// If `path` exists, append `-2`, `-3`, … until a free name is found.
+fn dedup_path(path: PathBuf) -> PathBuf {
+    if !path.exists() {
+        return path;
+    }
+    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let ext = path
+        .extension()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "png".to_string());
+    for n in 2..100_000 {
+        let cand = dir.join(format!("{stem}-{n}.{ext}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    path
+}
+
+/// Encode an egui ColorImage as a PNG file.
+fn save_color_image_png(img: &egui::ColorImage, path: &Path) -> Result<()> {
+    let w = img.size[0] as u32;
+    let h = img.size[1] as u32;
+    let mut buf = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for px in &img.pixels {
+        buf.extend_from_slice(&px.to_array());
+    }
+    let rgba = image::RgbaImage::from_raw(w, h, buf)
+        .ok_or_else(|| anyhow::anyhow!("image buffer size mismatch"))?;
+    rgba.save(path)?;
+    Ok(())
+}
+
+/// Crop an image to the vertical band that was visible in the live ScrollArea.
+fn crop_visible(img: egui::ColorImage, scroll_y: f32, view_h: f32, ppp: f32) -> egui::ColorImage {
+    let w = img.size[0];
+    let h = img.size[1];
+    let top = ((scroll_y * ppp).floor() as usize).min(h);
+    let bot = (((scroll_y + view_h) * ppp).ceil() as usize).min(h);
+    if bot <= top {
+        return img;
+    }
+    let pixels = img.pixels[top * w..bot * w].to_vec();
+    egui::ColorImage {
+        size: [w, bot - top],
+        pixels,
+    }
+}
+
+impl VirtualEscPosApp {
+    /// Render the entire receipt off-screen into an RGBA image. Returns the image
+    /// plus the pixels-per-point actually used (for visible-range cropping), or
+    /// None (with `shot_status` set) on failure.
+    fn render_receipt_image(
+        &mut self,
+        paper: PaperSize,
+        elements: &[ReceiptElement],
+    ) -> Option<(egui::ColorImage, f32)> {
+        let gl = self.gl.clone()?;
+        let width_pt = paper.width_px();
+        let height_pt = self.last_content_h.max(1.0);
+
+        // Clamp the pixel scale so the framebuffer stays within GL texture limits.
+        const MAX_DIM: f32 = 16384.0;
+        let mut ppp = self.shot.scale.clamp(1, 4) as f32;
+        let longest = width_pt.max(height_pt);
+        if longest * ppp > MAX_DIM {
+            ppp = (MAX_DIM / longest).max(1.0);
+        }
+
+        // Reuse a dedicated off-screen context so the font atlas is built once.
+        let octx = self
+            .offscreen
+            .get_or_insert_with(egui::Context::default)
+            .clone();
+        octx.set_visuals(egui::Visuals::light());
+        octx.set_pixels_per_point(ppp);
+
+        let owned: Vec<ReceiptElement> = elements.to_vec();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width_pt, height_pt),
+            )),
+            ..Default::default()
+        };
+        let full = octx.run(raw, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(egui::Color32::WHITE))
+                .show(ctx, |ui| {
+                    ui.set_width(width_pt);
+                    paint_receipt_contents(ui, &owned, paper);
+                });
+        });
+        let ppp = octx.pixels_per_point();
+        let clipped = octx.tessellate(full.shapes, ppp);
+
+        let w_px = ((width_pt * ppp).round() as u32).max(1);
+        let h_px = ((height_pt * ppp).round() as u32).max(1);
+
+        if self.shot_painter.is_none() {
+            match egui_glow::Painter::new(gl.clone(), "", None, false) {
+                Ok(p) => self.shot_painter = Some(p),
+                Err(e) => {
+                    self.shot_status = Some(format!("GL init failed: {e}"));
+                    return None;
+                }
+            }
+        }
+        let painter = self.shot_painter.as_mut().unwrap();
+
+        use eframe::glow::{self, HasContext as _};
+        let image = unsafe {
+            let fbo = gl.create_framebuffer().ok()?;
+            let tex = gl.create_texture().ok()?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                w_px as i32,
+                h_px as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                None,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(tex),
+                0,
+            );
+
+            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            if status != glow::FRAMEBUFFER_COMPLETE {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                gl.delete_framebuffer(fbo);
+                gl.delete_texture(tex);
+                self.shot_status =
+                    Some(format!("Off-screen framebuffer incomplete (0x{status:X})"));
+                return None;
+            }
+
+            gl.viewport(0, 0, w_px as i32, h_px as i32);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.clear_color(1.0, 1.0, 1.0, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+
+            painter.paint_and_update_textures([w_px, h_px], ppp, &clipped, &full.textures_delta);
+            let img = painter.read_screen_rgba([w_px, h_px]);
+
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.delete_framebuffer(fbo);
+            gl.delete_texture(tex);
+            img
+        };
+        Some((image, ppp))
+    }
+
+    /// Capture the receipt and write it to disk using the current settings.
+    fn save_capture(&mut self) {
+        let paper = *self.state.paper_size.lock().unwrap();
+        let elements = self.state.elements.lock().unwrap().clone();
+        if elements.is_empty() {
+            self.shot_status = Some("Receipt is empty — nothing to capture".to_string());
+            return;
+        }
+
+        let Some((mut img, ppp)) = self.render_receipt_image(paper, &elements) else {
+            return; // status already set
+        };
+        if self.shot.range == ShotRange::Visible {
+            img = crop_visible(img, self.last_scroll_y, self.last_view_h, ppp);
+        }
+
+        let dir = self.shot.dir.clone();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.shot_status = Some(format!("Cannot create folder: {e}"));
+            return;
+        }
+
+        let vars = NameVars::now(paper);
+        let tpl = self.shot.effective_template();
+        let seq = next_sequence(&dir, &tpl, &vars);
+        let name = format!("{}.png", render_template(&tpl, &vars, seq));
+        let path = dedup_path(dir.join(name));
+
+        match save_color_image_png(&img, &path) {
+            Ok(()) => {
+                let fname = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                self.last_saved = Some(fname.clone());
+                self.shot_status = Some(format!("Saved {fname}"));
+                println!("Saved screenshot: {}", path.display());
+                if self.shot.remember {
+                    self.shot.save();
+                }
+                if self.shot.open_after {
+                    let _ = std::process::Command::new("open").arg(&dir).spawn();
+                }
+            }
+            Err(e) => self.shot_status = Some(format!("Save failed: {e}")),
+        }
+    }
+
+    /// The screenshot settings popover body.
+    fn screenshot_settings_ui(&mut self, ui: &mut egui::Ui) {
+        let gray = egui::Color32::from_gray(120);
+
+        // Header with close button.
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Screenshot").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("\u{00D7}").color(gray).size(18.0))
+                            .frame(false),
+                    )
+                    .on_hover_text("Close")
+                    .clicked()
+                {
+                    self.show_shot_settings = false;
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        // Save location.
+        ui.label(egui::RichText::new("SAVE LOCATION").small().color(gray));
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            if ui.button("Browse...").clicked() {
+                if let Some(d) = rfd::FileDialog::new()
+                    .set_directory(&self.shot.dir)
+                    .pick_folder()
+                {
+                    self.shot.dir = d;
+                }
+            }
+            ui.label(
+                egui::RichText::new(shorten_path(&self.shot.dir))
+                    .monospace()
+                    .small(),
+            );
+        });
+        ui.add_space(12.0);
+
+        // Filename preset + optional custom template.
+        ui.label(egui::RichText::new("FILENAME").small().color(gray));
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if shot_seg(ui, "Timestamp", self.shot.preset == NamingPreset::Timestamp).clicked() {
+                self.shot.preset = NamingPreset::Timestamp;
+            }
+            if shot_seg(ui, "Prefix + #", self.shot.preset == NamingPreset::Sequence).clicked() {
+                self.shot.preset = NamingPreset::Sequence;
+            }
+            if shot_seg(ui, "Custom", self.shot.preset == NamingPreset::Custom).clicked() {
+                self.shot.preset = NamingPreset::Custom;
+            }
+        });
+        if self.shot.preset == NamingPreset::Custom {
+            ui.add_space(6.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.shot.custom_template)
+                    .desired_width(f32::INFINITY)
+                    .font(egui::TextStyle::Monospace),
+            );
+            ui.add_space(5.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                for tok in ["{name}", "{date}", "{time}", "{seq}", "{paper}"] {
+                    if shot_chip(ui, tok).clicked() {
+                        self.shot.custom_template.push_str(tok);
+                    }
+                }
+            });
+        }
+        ui.add_space(10.0);
+
+        // Live filename preview card (green = unique, amber = may collide).
+        let paper = *self.state.paper_size.lock().unwrap();
+        let vars = NameVars::now(paper);
+        let tpl = self.shot.effective_template();
+        let seq = next_sequence(&self.shot.dir, &tpl, &vars);
+        let preview = format!("{}.png", render_template(&tpl, &vars, seq));
+        let unique = template_has_unique_token(&tpl);
+        let (fill, stroke) = if unique {
+            (
+                egui::Color32::from_rgb(0xf2, 0xf8, 0xf2),
+                egui::Color32::from_rgb(0xd4, 0xe6, 0xd4),
+            )
+        } else {
+            (
+                egui::Color32::from_rgb(0xfd, 0xf5, 0xea),
+                egui::Color32::from_rgb(0xf0, 0xdb, 0xbe),
+            )
+        };
+        egui::Frame::none()
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0, stroke))
+            .rounding(egui::Rounding::same(7.0))
+            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Preview").small().color(gray));
+                    ui.label(
+                        egui::RichText::new(&preview)
+                            .monospace()
+                            .color(egui::Color32::from_rgb(0x1f, 0x7d, 0x45)),
+                    );
+                });
+                if !unique {
+                    ui.label(
+                        egui::RichText::new(
+                            "No {seq}/{time}: repeated saves get -2, -3... suffixes",
+                        )
+                        .small()
+                        .color(egui::Color32::from_rgb(0xb8, 0x72, 0x2a)),
+                    );
+                }
+            });
+        ui.add_space(12.0);
+
+        // Range & quality.
+        ui.label(egui::RichText::new("RANGE & QUALITY").small().color(gray));
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if shot_seg(ui, "Whole receipt", self.shot.range == ShotRange::Full).clicked() {
+                self.shot.range = ShotRange::Full;
+            }
+            if shot_seg(ui, "Visible", self.shot.range == ShotRange::Visible).clicked() {
+                self.shot.range = ShotRange::Visible;
+            }
+            ui.add_space(10.0);
+            if shot_seg(ui, "1x", self.shot.scale == 1).clicked() {
+                self.shot.scale = 1;
+            }
+            if shot_seg(ui, "2x", self.shot.scale == 2).clicked() {
+                self.shot.scale = 2;
+            }
+        });
+        ui.add_space(10.0);
+
+        ui.checkbox(&mut self.shot.open_after, "Reveal in Finder after saving");
+        ui.checkbox(&mut self.shot.remember, "Remember these settings");
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        // Footer: capture button + last-saved note.
+        ui.horizontal(|ui| {
+            if shot_primary_button(ui, "Capture now").clicked() {
+                self.pending_capture = true;
+            }
+            if let Some(name) = &self.last_saved {
+                ui.label(
+                    egui::RichText::new(format!("\u{2713} {name}"))
+                        .small()
+                        .color(egui::Color32::from_rgb(0x1f, 0x9d, 0x57)),
+                );
+            } else if let Some(msg) = &self.shot_status {
+                ui.label(egui::RichText::new(msg).small().color(gray));
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod screenshot_tests {
+    use super::*;
+
+    fn vars() -> NameVars {
+        NameVars {
+            name: "receipt".to_string(),
+            date: "20260605".to_string(),
+            time: "143022".to_string(),
+            paper: "80mm".to_string(),
+        }
+    }
+
+    #[test]
+    fn template_expands_tokens() {
+        let v = vars();
+        assert_eq!(
+            render_template("{name}-{date}-{time}", &v, 7),
+            "receipt-20260605-143022"
+        );
+        assert_eq!(render_template("{name}-{seq}", &v, 7), "receipt-0007");
+        assert_eq!(render_template("{paper}_{seq}", &v, 42), "80mm_0042");
+    }
+
+    #[test]
+    fn template_sanitizes_and_falls_back() {
+        let v = vars();
+        // Path separators in tokens would be unsafe; ensure they are replaced.
+        assert_eq!(render_template("a/b:c", &v, 1), "a-b-c");
+        assert_eq!(render_template("   ", &v, 1), "receipt");
+    }
+
+    #[test]
+    fn unique_token_detection() {
+        assert!(template_has_unique_token("{name}-{seq}"));
+        assert!(template_has_unique_token("{name}-{time}"));
+        assert!(!template_has_unique_token("{name}-{date}"));
+        assert!(!template_has_unique_token("receipt"));
+    }
+
+    #[test]
+    fn next_sequence_scans_existing_files() {
+        let dir = std::env::temp_dir().join(format!("escpresso_seq_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = vars();
+        // Empty dir -> 1
+        assert_eq!(next_sequence(&dir, "{name}-{seq}", &v), 1);
+        // Existing receipt-0001.png and receipt-0005.png -> next is 6
+        std::fs::write(dir.join("receipt-0001.png"), b"x").unwrap();
+        std::fs::write(dir.join("receipt-0005.png"), b"x").unwrap();
+        std::fs::write(dir.join("unrelated.png"), b"x").unwrap();
+        assert_eq!(next_sequence(&dir, "{name}-{seq}", &v), 6);
+        // No {seq} token -> always 1
+        assert_eq!(next_sequence(&dir, "{name}-{date}", &v), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A primary (filled, dark) button used in the screenshot UI.
+fn shot_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE))
+            .fill(egui::Color32::from_gray(24))
+            .rounding(egui::Rounding::same(5.0)),
+    )
+}
+
+/// A small icon button. egui renders emoji glyphs (e.g. the gear) in their own
+/// ink and ignores text color, so we keep a dark glyph on a light fill and show
+/// the "active" state with a darker fill + border instead of inverting to black.
+fn shot_icon_toggle(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let bg = if active {
+        egui::Color32::from_gray(206)
+    } else {
+        egui::Color32::from_gray(238)
+    };
+    let stroke = if active {
+        egui::Stroke::new(1.0, egui::Color32::from_gray(120))
+    } else {
+        egui::Stroke::NONE
+    };
+    ui.add(
+        egui::Button::new(
+            egui::RichText::new(label)
+                .color(egui::Color32::from_gray(30))
+                .size(15.0),
+        )
+        .fill(bg)
+        .stroke(stroke)
+        .rounding(egui::Rounding::same(5.0)),
+    )
+}
+
+/// A segmented-control button: dark when selected, light otherwise.
+fn shot_seg(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    let (bg, fg) = if selected {
+        (egui::Color32::from_gray(24), egui::Color32::WHITE)
+    } else {
+        (egui::Color32::from_gray(244), egui::Color32::from_gray(55))
+    };
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).color(fg).size(12.0))
+            .fill(bg)
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(214)))
+            .rounding(egui::Rounding::same(5.0)),
+    )
+}
+
+/// A pill-shaped token chip for inserting template placeholders.
+fn shot_chip(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).monospace().size(11.0))
+            .fill(egui::Color32::from_gray(238))
+            .rounding(egui::Rounding::same(9.0)),
+    )
 }

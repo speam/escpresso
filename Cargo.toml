@@ -21,9 +21,14 @@ exclude = [
 [dependencies]
 eframe = "0.29"
 egui = "0.29"
+egui_glow = "0.29"
 tokio = { version = "1", features = ["full"] }
 anyhow = "1.0"
 encoding_rs = "0.8"
 qrcode = "0.14"
 codepage-437 = "0.1"
 objc = "0.2"
+# Screenshot export: off-screen render -> PNG, native folder picker, local timestamps
+image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = "0.15"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
