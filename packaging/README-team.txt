@@ -7,15 +7,22 @@ build: runs on both Apple Silicon and Intel Macs. No Rust, no install needed.
 
 Requirement: the Mac and the POS must be on the same Wi-Fi / LAN.
 
+INSTALL
+-------
+  1. Open the .dmg, then drag "StoreHub LAN Thermal Printer Simulator" onto the
+     Applications folder shown in the same window.
+  2. Eject the .dmg (drag it to the Trash / press the eject button).
+
 FIRST-TIME OPEN (do this once)
 ------------------------------
 macOS blocks apps downloaded from chat/web ("damaged / can't be opened") until
-you clear the quarantine flag. This app isn't Apple-notarized, so do this once:
+you clear the quarantine flag. This app isn't Apple-notarized, so do this once
+after installing:
 
   1. Open Terminal  (press Cmd-Space, type "Terminal", press Enter).
   2. Type this, WITH a space at the end:   xattr -cr
-  3. Drag the app "StoreHub LAN Thermal Printer Simulator.app" from Finder into
-     the Terminal window — its path fills in automatically.
+  3. Drag the app from the Applications folder into the Terminal window — its
+     path fills in automatically.
   4. Press Enter.
   5. Double-click the app — it opens normally now (and every time after).
 
@@ -28,7 +35,6 @@ USE IT
 
 NOTES
 -----
-  - Drag the app into your Applications folder to keep it.
   - If nothing prints: check the Mac and POS are on the same Wi-Fi, and that the
     IP matches the title bar (it can change when the Mac reconnects to Wi-Fi).
   - Based on the open-source escpresso (MIT). github.com/jflaflamme/escpresso

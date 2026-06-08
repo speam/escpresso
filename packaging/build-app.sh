@@ -55,7 +55,30 @@ cp -R "$APP" "$STAGE/"
 cp "$ROOT/packaging/README-team.txt" "$STAGE/README.txt"
 ( cd "$ROOT/dist" && ditto -c -k --sequesterRsrc --keepParent "$APPNAME" "StoreHub-LAN-Thermal-Printer-Simulator.zip" )
 
+echo "==> Building DMG (drag-to-Applications; preserves +x bit, unlike zip)"
+# A DMG is the more robust hand-off: it keeps the executable permission bit and
+# bundle integrity that chat/email transfers strip from a plain zip, and gives
+# users the familiar drag-into-Applications install. It does NOT remove the
+# Gatekeeper first-open step — the app is only ad-hoc signed, not notarized — so
+# README-team.txt still documents the one-time `xattr -cr` unquarantine.
+DMG="$ROOT/dist/StoreHub-LAN-Thermal-Printer-Simulator.dmg"
+DMGSTAGE="$ROOT/dist/dmg-stage"
+rm -rf "$DMGSTAGE" "$DMG"
+mkdir -p "$DMGSTAGE"
+cp -R "$APP" "$DMGSTAGE/"
+cp "$ROOT/packaging/README-team.txt" "$DMGSTAGE/README.txt"
+ln -s /Applications "$DMGSTAGE/Applications"   # drag target inside the DMG window
+hdiutil create \
+  -volname "$APPNAME" \
+  -srcfolder "$DMGSTAGE" \
+  -fs HFS+ \
+  -format UDZO \
+  -ov \
+  "$DMG" >/dev/null
+rm -rf "$DMGSTAGE"
+
 echo
 echo "Done."
 echo "  App: $APP"
-echo "  Zip: $ZIP   <-- share this with the team"
+echo "  DMG: $DMG   <-- share this with the team (recommended)"
+echo "  Zip: $ZIP"
