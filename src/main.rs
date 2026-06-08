@@ -1816,17 +1816,19 @@ const DEFAULT_PORT: &str = "9100";
 /// Parse `--bind <addr>` (or `--bind=<addr>`) into a normalized `host:port`.
 ///
 /// Accepted forms: `IP` (port defaults to 9100), `IP:PORT`, `:PORT`. When the
-/// flag is absent it returns the wildcard `0.0.0.0:9100` — the original
-/// single-instance behavior, reachable on every interface.
+/// flag is absent we bind THIS Mac's detected LAN IP **specifically** (e.g.
+/// `192.168.0.104:9100`), not the `0.0.0.0` wildcard.
 ///
-/// To run several simulators on one Mac, give each an explicit IP on the SAME
-/// port, e.g. `--bind 192.168.1.50` and `--bind 192.168.1.51`. Two listeners
-/// coexist as long as their local address differs; only an identical address
-/// (e.g. two wildcard defaults) collides. Because tokio sets SO_REUSEADDR, a
-/// specific-IP instance even coexists with the wildcard default — the kernel
-/// routes each connection to the most specific matching local address. Each IP
-/// must actually exist on the machine (a real NIC or an `ifconfig alias`).
-/// IPv4 only.
+/// Why not the wildcard: a wildcard listener is a catch-all. With several
+/// simulators running (each on its own alias IP) and one closed, print jobs
+/// aimed at the closed instance's IP would silently fall through to the wildcard
+/// listener — the wrong printer. Binding a specific address means a closed
+/// instance's IP simply refuses connections. Falls back to `0.0.0.0` only when
+/// no LAN IP can be detected (offline).
+///
+/// To run several simulators on one Mac, each gets its own IP on the SAME port
+/// (the "+ New printer" button automates this via `--bind <ip>` + an alias).
+/// Two listeners coexist as long as their local address differs. IPv4 only.
 fn parse_bind_addr() -> String {
     let mut raw: Option<String> = None;
     let mut args = std::env::args().skip(1);
@@ -1839,7 +1841,13 @@ fn parse_bind_addr() -> String {
             break;
         }
     }
-    normalize_bind(raw)
+    match raw {
+        Some(r) if !r.is_empty() => normalize_bind(Some(r)),
+        _ => match detect_lan_ip() {
+            Some(ip) => format!("{}:{}", ip, DEFAULT_PORT),
+            None => format!("0.0.0.0:{}", DEFAULT_PORT),
+        },
+    }
 }
 
 /// Pure normalization of a `--bind` value into `host:port` (see `parse_bind_addr`).
@@ -2962,14 +2970,15 @@ fn print_help() {
          \n\
          OPTIONS:\n\
          \x20   --bind <addr>   Address for the RAW printer port. Forms: IP, IP:PORT, :PORT.\n\
-         \x20                   Default: 0.0.0.0:{port} (all interfaces, single instance).\n\
+         \x20                   Default: this Mac's LAN IP on port {port} (a specific bind,\n\
+         \x20                   not the 0.0.0.0 wildcard, so closed instances stop answering).\n\
          \x20   --lan-ip        Print the detected LAN IP and exit.\n\
          \x20   -h, --help      Show this help.\n\
          \n\
          RUN MULTIPLE SIMULATORS ON ONE MAC:\n\
          \x20   Each instance must bind a different local IP on the SAME port {port}.\n\
-         \x20   1. Give the Mac extra IPs (real NIC, or alias):\n\
-         \x20        sudo ifconfig en0 alias 192.168.1.51 255.255.255.0 up\n\
+         \x20   1. Give the Mac extra IPs (real NIC, or /32 alias):\n\
+         \x20        sudo ifconfig en0 alias 192.168.1.51 netmask 255.255.255.255\n\
          \x20   2. Launch one process per IP (open -n starts a second copy of the .app):\n\
          \x20        open -n \"StoreHub LAN Thermal Printer Simulator.app\" --args --bind 192.168.1.50\n\
          \x20        open -n \"StoreHub LAN Thermal Printer Simulator.app\" --args --bind 192.168.1.51\n\
@@ -4078,7 +4087,9 @@ mod bind_tests {
     use super::*;
 
     #[test]
-    fn defaults_to_wildcard_9100() {
+    fn normalize_bind_falls_back_to_wildcard() {
+        // The pure normalizer's empty case = the offline fallback. The real
+        // no-flag default (parse_bind_addr) binds the detected LAN IP instead.
         assert_eq!(normalize_bind(None), "0.0.0.0:9100");
         assert_eq!(normalize_bind(Some(String::new())), "0.0.0.0:9100");
     }
