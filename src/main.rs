@@ -2061,29 +2061,52 @@ fn add_ip_alias(iface: &str, ip: &str) -> Result<(), String> {
     }
 }
 
+/// Remove an alias IP this instance added (mirror of `add_ip_alias`), so a closed
+/// printer's address fully disappears instead of just refusing on :9100. Prompts
+/// for admin rights. Best-effort: only called for aliases WE created, and skipped
+/// entirely on a force-kill (aliases also clear on the next reboot).
+fn remove_ip_alias(iface: &str, ip: &str) -> Result<(), String> {
+    let shell_cmd = format!("ifconfig {} -alias {}", iface, ip);
+    let script = format!(
+        "do shell script \"{}\" with administrator privileges",
+        shell_cmd
+    );
+    let output = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .map_err(|e| format!("Couldn't run osascript: {}", e))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
 /// Launch another independent simulator window bound to `bind` (e.g.
 /// `192.168.0.150:9100`). Inside a `.app` bundle we use `open -n` so macOS
 /// treats it as a separate app (own Dock tile + window); otherwise we exec the
-/// binary directly (e.g. `cargo run`).
-fn spawn_another_instance(bind: &str) -> Result<(), String> {
+/// binary directly (e.g. `cargo run`). When `owns_alias` is set, the child is
+/// told (via `--owns-alias`) to remove its bind IP on close.
+fn spawn_another_instance(bind: &str, owns_alias: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let app_bundle = exe
         .ancestors()
         .nth(3)
         .filter(|p| p.extension().map(|e| e == "app").unwrap_or(false));
+    let mut args: Vec<&str> = vec!["--bind", bind];
+    if owns_alias {
+        args.push("--owns-alias");
+    }
     let result = if let Some(app) = app_bundle {
         std::process::Command::new("open")
             .arg("-n")
             .arg(app)
             .arg("--args")
-            .arg("--bind")
-            .arg(bind)
+            .args(&args)
             .spawn()
     } else {
-        std::process::Command::new(&exe)
-            .arg("--bind")
-            .arg(bind)
-            .spawn()
+        std::process::Command::new(&exe).args(&args).spawn()
     };
     result
         .map(|_| ())
@@ -2198,13 +2221,23 @@ struct VirtualEscPosApp {
     new_printer_pending: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// Receiver for the background "find a free IP" scan; `Some` while scanning.
     new_printer_scan: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    /// The alias IP this instance owns and should remove on close (set when the
+    /// process was spawned with `--owns-alias`). `None` for the first instance,
+    /// which binds a pre-existing IP it must not touch.
+    cleanup_alias: Option<String>,
 }
 
 impl VirtualEscPosApp {
-    fn new(cc: &eframe::CreationContext, state: AppState, listen_addr: String) -> Self {
+    fn new(
+        cc: &eframe::CreationContext,
+        state: AppState,
+        listen_addr: String,
+        cleanup_alias: Option<String>,
+    ) -> Self {
         Self {
             state,
             listen_addr,
+            cleanup_alias,
             #[cfg(target_os = "macos")]
             dock_icon_ptr: load_app_icon(),
             shot: ScreenshotSettings::load(),
@@ -2584,6 +2617,24 @@ impl eframe::App for VirtualEscPosApp {
             ctx.request_repaint();
         }
     }
+
+    /// On graceful shutdown (window closed / Cmd-Q), drop the alias IP this
+    /// instance owns so the closed printer's address fully disappears — not just
+    /// refuses on :9100. Prompts once for the Mac password (mirrors adding it).
+    /// Skipped on force-kill; aliases also clear on the next reboot.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(ip) = self.cleanup_alias.take() {
+            // Safety net: never remove loopback or this Mac's primary LAN IP,
+            // even if somehow flagged. We only ever own aliases we created.
+            let is_loopback = ip.starts_with("127.");
+            let is_primary = detect_lan_ip().as_deref() == Some(ip.as_str());
+            if !is_loopback && !is_primary {
+                if let Some((iface, _)) = iface_for_ip(&ip) {
+                    let _ = remove_ip_alias(&iface, &ip);
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2891,6 +2942,13 @@ fn main() -> Result<()> {
     // once, each on the same port but a different local IP.
     let bind_addr = parse_bind_addr();
     let display_addr = display_addr_for(&bind_addr);
+    // If spawned by "+ New printer" (--owns-alias), remember the alias IP to
+    // remove on close so a closed printer's address disappears entirely.
+    let cleanup_alias = {
+        let owns = std::env::args().any(|a| a == "--owns-alias");
+        let (host, _) = split_host_port(&bind_addr);
+        (owns && host != "0.0.0.0").then(|| host.to_string())
+    };
     let state = AppState::new();
     let state_clone = state.clone();
 
@@ -2955,7 +3013,14 @@ fn main() -> Result<()> {
     eframe::run_native(
         "StoreHub LAN Thermal Printer Simulator",
         options,
-        Box::new(move |cc| Ok(Box::new(VirtualEscPosApp::new(cc, state, display_addr)))),
+        Box::new(move |cc| {
+            Ok(Box::new(VirtualEscPosApp::new(
+                cc,
+                state,
+                display_addr,
+                cleanup_alias,
+            )))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("Failed to run app: {}", e))
 }
@@ -3843,6 +3908,9 @@ impl VirtualEscPosApp {
             .clone()
             .unwrap_or_else(|| "en0".to_string());
         let already_present = local_ipv4_addrs().iter().any(|a| a == &ip);
+        // Only let the child remove the alias on close if WE added it here —
+        // never clean up a pre-existing address the user/IT configured.
+        let owns_alias = !already_present;
         let (tx, rx) = std::sync::mpsc::channel();
         self.new_printer_pending = Some(rx);
         self.new_printer_status = None;
@@ -3851,7 +3919,7 @@ impl VirtualEscPosApp {
                 if !already_present {
                     add_ip_alias(&iface, &ip)?;
                 }
-                spawn_another_instance(&format!("{}:9100", ip))?;
+                spawn_another_instance(&format!("{}:9100", ip), owns_alias)?;
                 Ok(format!("Opened a printer at {}:9100", ip))
             })();
             let _ = tx.send(result);

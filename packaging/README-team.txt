@@ -28,7 +28,9 @@ USE MULTIPLE PRINTERS
        address), and opens another printer window — its title bar shows the
        new IP:9100.
     3. Point each POS printer at the IP shown in its window, port 9100.
-  Repeat for more. The extra IPs are temporary and clear when the Mac restarts.
+  Repeat for more. Closing a printer window removes its IP again (you may be
+  asked for your password) so jobs never go to a closed printer; any leftover
+  IPs also clear when the Mac restarts.
 
 IF NOTHING PRINTS
 -----------------
