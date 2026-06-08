@@ -2022,8 +2022,17 @@ fn find_free_ip(base: &str) -> Option<String> {
 /// native macOS password dialog (no Terminal). The alias is not persistent — it
 /// disappears on reboot. (`Command` itself is cross-platform so this still
 /// compiles on the Linux CI; only the runtime `osascript` call is macOS-only.)
-fn add_ip_alias(iface: &str, ip: &str, netmask: &str) -> Result<(), String> {
-    let shell_cmd = format!("ifconfig {} alias {} {} up", iface, ip, netmask);
+///
+/// The alias MUST use a /32 host netmask. On macOS a same-subnet alias added
+/// with the interface's real mask (e.g. /24) installs the address but creates a
+/// duplicate connected route and NO local (lo0) delivery route, so the alias is
+/// unreachable — even from this machine. /32 installs it as a proper host
+/// address that answers ARP and receives connections.
+fn add_ip_alias(iface: &str, ip: &str) -> Result<(), String> {
+    // The `netmask` keyword is required: a bare positional mask is parsed as the
+    // broadcast address on macOS, leaving the real mask at the interface's /24 —
+    // which is exactly what makes the alias unreachable.
+    let shell_cmd = format!("ifconfig {} alias {} netmask 255.255.255.255", iface, ip);
     let script = format!(
         "do shell script \"{}\" with administrator privileges",
         shell_cmd
@@ -2173,8 +2182,8 @@ struct VirtualEscPosApp {
     show_new_printer: bool,
     /// Editable target IP for the new instance.
     new_printer_ip: String,
-    /// `(interface, netmask)` the alias is added to; computed when the popover opens.
-    new_printer_iface: Option<(String, String)>,
+    /// Interface the alias is added to (e.g. `en0`); computed when the popover opens.
+    new_printer_iface: Option<String>,
     /// Result of the last add/open attempt: `(success, message)`.
     new_printer_status: Option<(bool, String)>,
     /// Receiver for the background add-alias + spawn worker; `Some` while in flight.
@@ -2364,7 +2373,7 @@ impl eframe::App for VirtualEscPosApp {
                         self.show_new_printer = !self.show_new_printer;
                         if self.show_new_printer {
                             if let Some(ip) = detect_lan_ip() {
-                                self.new_printer_iface = iface_for_ip(&ip);
+                                self.new_printer_iface = iface_for_ip(&ip).map(|(n, _)| n);
                                 // Instant guess, then auto-scan for a verified-free IP.
                                 if self.new_printer_ip.is_empty() {
                                     self.new_printer_ip = suggest_alias_ip(&ip);
@@ -3746,10 +3755,10 @@ impl VirtualEscPosApp {
                         .color(gray),
                 );
             });
-        } else if let Some((iface, netmask)) = &self.new_printer_iface {
+        } else if let Some(iface) = &self.new_printer_iface {
             ui.add_space(3.0);
             ui.label(
-                egui::RichText::new(format!("on {} · netmask {}", iface, netmask))
+                egui::RichText::new(format!("added to {} as a /32 alias", iface))
                     .small()
                     .color(gray),
             );
@@ -3820,10 +3829,10 @@ impl VirtualEscPosApp {
     /// admin password dialog doesn't freeze the UI. Result is polled in `update`.
     fn start_new_printer(&mut self) {
         let ip = self.new_printer_ip.trim().to_string();
-        let (iface, netmask) = self
+        let iface = self
             .new_printer_iface
             .clone()
-            .unwrap_or_else(|| ("en0".to_string(), "255.255.255.0".to_string()));
+            .unwrap_or_else(|| "en0".to_string());
         let already_present = local_ipv4_addrs().iter().any(|a| a == &ip);
         let (tx, rx) = std::sync::mpsc::channel();
         self.new_printer_pending = Some(rx);
@@ -3831,7 +3840,7 @@ impl VirtualEscPosApp {
         std::thread::spawn(move || {
             let result = (|| -> Result<String, String> {
                 if !already_present {
-                    add_ip_alias(&iface, &ip, &netmask)?;
+                    add_ip_alias(&iface, &ip)?;
                 }
                 spawn_another_instance(&format!("{}:9100", ip))?;
                 Ok(format!("Opened a printer at {}:9100", ip))
