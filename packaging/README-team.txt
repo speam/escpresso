@@ -37,4 +37,3 @@ NOTES
 -----
   - If nothing prints: check the Mac and POS are on the same Wi-Fi, and that the
     IP matches the title bar (it can change when the Mac reconnects to Wi-Fi).
-  - Based on the open-source escpresso (MIT). github.com/jflaflamme/escpresso
