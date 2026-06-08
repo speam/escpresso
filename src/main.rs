@@ -1787,7 +1787,7 @@ fn lan_ip_from_ifconfig() -> Option<String> {
             (172, x) if (16..=31).contains(&x) => 2,
             _ => continue, // not a private LAN address
         };
-        if best.as_ref().map_or(true, |(p, _)| pri < *p) {
+        if best.as_ref().is_none_or(|(p, _)| pri < *p) {
             best = Some((pri, ip));
         }
     }
@@ -1808,6 +1808,269 @@ fn detect_lan_ip() -> Option<String> {
     } else {
         Some(ip.to_string())
     }
+}
+
+/// Default RAW/JetDirect thermal-printer port; the de-facto standard a POS sends to.
+const DEFAULT_PORT: &str = "9100";
+
+/// Parse `--bind <addr>` (or `--bind=<addr>`) into a normalized `host:port`.
+///
+/// Accepted forms: `IP` (port defaults to 9100), `IP:PORT`, `:PORT`. When the
+/// flag is absent it returns the wildcard `0.0.0.0:9100` — the original
+/// single-instance behavior, reachable on every interface.
+///
+/// To run several simulators on one Mac, give each an explicit IP on the SAME
+/// port, e.g. `--bind 192.168.1.50` and `--bind 192.168.1.51`. Two listeners
+/// coexist as long as their local address differs; only an identical address
+/// (e.g. two wildcard defaults) collides. Because tokio sets SO_REUSEADDR, a
+/// specific-IP instance even coexists with the wildcard default — the kernel
+/// routes each connection to the most specific matching local address. Each IP
+/// must actually exist on the machine (a real NIC or an `ifconfig alias`).
+/// IPv4 only.
+fn parse_bind_addr() -> String {
+    let mut raw: Option<String> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--bind" {
+            raw = args.next();
+            break;
+        } else if let Some(v) = a.strip_prefix("--bind=") {
+            raw = Some(v.to_string());
+            break;
+        }
+    }
+    normalize_bind(raw)
+}
+
+/// Pure normalization of a `--bind` value into `host:port` (see `parse_bind_addr`).
+fn normalize_bind(raw: Option<String>) -> String {
+    let raw = match raw {
+        Some(r) if !r.is_empty() => r,
+        _ => return format!("0.0.0.0:{}", DEFAULT_PORT),
+    };
+    if let Some(rest) = raw.strip_prefix(':') {
+        // ":9100" -> bind every interface on that port
+        format!("0.0.0.0:{}", rest)
+    } else if raw.contains(':') {
+        raw // "ip:port" used as-is
+    } else {
+        format!("{}:{}", raw, DEFAULT_PORT) // bare "ip" -> default port
+    }
+}
+
+/// Split a normalized `host:port` into its parts, defaulting a missing port.
+fn split_host_port(addr: &str) -> (&str, &str) {
+    addr.rsplit_once(':').unwrap_or((addr, DEFAULT_PORT))
+}
+
+/// The address to SHOW the user (window title / UI hint). For a wildcard bind
+/// (`0.0.0.0`) we substitute the detected LAN IP so a POS knows where to send;
+/// an explicit IP is shown as-is.
+fn display_addr_for(bind_addr: &str) -> String {
+    let (host, port) = split_host_port(bind_addr);
+    let host = if host == "0.0.0.0" || host.is_empty() {
+        detect_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string())
+    } else {
+        host.to_string()
+    };
+    format!("{}:{}", host, port)
+}
+
+// ----------------------------------------------------------------------------
+// In-app multi-instance support
+//
+// With the port fixed at 9100, each extra simulator on one Mac needs its own
+// local IP. The "New printer" popover adds a temporary alias IP (via an admin
+// password prompt — no Terminal) and launches another window bound to it.
+// ----------------------------------------------------------------------------
+
+/// Convert an ifconfig hex netmask like `0xffffff00` to dotted `255.255.255.0`.
+fn hex_netmask_to_dotted(hex: &str) -> Option<String> {
+    let h = hex.strip_prefix("0x").unwrap_or(hex);
+    let v = u32::from_str_radix(h, 16).ok()?;
+    Some(format!(
+        "{}.{}.{}.{}",
+        (v >> 24) & 0xff,
+        (v >> 16) & 0xff,
+        (v >> 8) & 0xff,
+        v & 0xff
+    ))
+}
+
+/// Find the interface name and netmask currently carrying `ip` by parsing
+/// `ifconfig`: an unindented `enN: flags=...` header precedes indented
+/// `inet <ip> netmask 0x... ...` lines. Returns `(iface, netmask_dotted)`.
+fn iface_for_ip(ip: &str) -> Option<(String, String)> {
+    let output = std::process::Command::new("ifconfig").output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut cur: Option<String> = None;
+    for line in text.lines() {
+        let is_header = !line.starts_with([' ', '\t']) && line.contains(':');
+        if is_header {
+            cur = line.split(':').next().map(|s| s.to_string());
+            continue;
+        }
+        let rest = match line.trim().strip_prefix("inet ") {
+            Some(r) => r,
+            None => continue,
+        };
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        if toks.first() != Some(&ip) {
+            continue;
+        }
+        let netmask = toks
+            .iter()
+            .position(|t| *t == "netmask")
+            .and_then(|i| toks.get(i + 1))
+            .and_then(|h| hex_netmask_to_dotted(h))
+            .unwrap_or_else(|| "255.255.255.0".to_string());
+        return Some((cur?, netmask));
+    }
+    None
+}
+
+/// Every IPv4 address currently configured on the machine (one per `inet` line).
+fn local_ipv4_addrs() -> Vec<String> {
+    let mut addrs = Vec::new();
+    if let Ok(output) = std::process::Command::new("ifconfig").output() {
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            if let Some(rest) = line.trim().strip_prefix("inet ") {
+                if let Some(ip) = rest.split_whitespace().next() {
+                    addrs.push(ip.to_string());
+                }
+            }
+        }
+    }
+    addrs
+}
+
+/// Suggest a host address on the same /24 as `base` for the "add printer" field.
+/// Just a starting point the user can edit; `.150` is usually above DHCP pools.
+fn suggest_alias_ip(base: &str) -> String {
+    let mut octets: Vec<&str> = base.split('.').collect();
+    if octets.len() != 4 {
+        return base.to_string();
+    }
+    octets[3] = if octets[3] == "150" { "151" } else { "150" };
+    octets.join(".")
+}
+
+/// True if `s` is a 6-group colon-separated MAC address (e.g. `a1:b2:c3:d4:e5:f6`).
+fn is_mac(s: &str) -> bool {
+    let parts: Vec<&str> = s.split(':').collect();
+    parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| (1..=2).contains(&p.len()) && p.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Heuristic: is `ip` currently in use on the LAN? It answers a ping, or leaves a
+/// resolved MAC in the ARP cache (catches ping-silent but ARP-replying hosts).
+/// Only well-supported macOS `ping` flags are used so a flag error can't be
+/// misread as "free". Used to auto-pick a free address; not a hard guarantee.
+fn ip_in_use(ip: &str) -> bool {
+    let answered_ping = std::process::Command::new("ping")
+        .args(["-c", "1", "-t", "1", ip])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if answered_ping {
+        return true;
+    }
+    // The ping above also nudges the ARP cache; a resolved entry => host exists.
+    if let Ok(o) = std::process::Command::new("arp").args(["-n", ip]).output() {
+        let text = String::from_utf8_lossy(&o.stdout);
+        return text.contains(" at ")
+            && !text.contains("incomplete")
+            && text.split_whitespace().any(is_mac);
+    }
+    false
+}
+
+/// Scan the local /24 for an address not assigned to this machine and not
+/// answering on the network, returning the first free one. Prefers the high host
+/// range (commonly outside DHCP pools). Probes are bounded so a busy network
+/// can't hang the scan; returns None if nothing free is found within the budget.
+fn find_free_ip(base: &str) -> Option<String> {
+    let octets: Vec<&str> = base.split('.').collect();
+    if octets.len() != 4 {
+        return None;
+    }
+    let prefix = format!("{}.{}.{}", octets[0], octets[1], octets[2]);
+    let locals = local_ipv4_addrs();
+    // .150..=.250 first (usually free), then .2..=.149; cap total probes.
+    let order = (150u16..=250).chain(2..=149);
+    let mut probes = 0;
+    for host in order {
+        if probes >= 40 {
+            break;
+        }
+        let cand = format!("{}.{}", prefix, host);
+        if locals.iter().any(|a| a == &cand) {
+            continue; // already on this machine
+        }
+        probes += 1;
+        if !ip_in_use(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Add a temporary alias IP to an interface, prompting for admin rights via a
+/// native macOS password dialog (no Terminal). The alias is not persistent — it
+/// disappears on reboot. (`Command` itself is cross-platform so this still
+/// compiles on the Linux CI; only the runtime `osascript` call is macOS-only.)
+fn add_ip_alias(iface: &str, ip: &str, netmask: &str) -> Result<(), String> {
+    let shell_cmd = format!("ifconfig {} alias {} {} up", iface, ip, netmask);
+    let script = format!(
+        "do shell script \"{}\" with administrator privileges",
+        shell_cmd
+    );
+    let output = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .map_err(|e| format!("Couldn't run osascript: {}", e))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&output.stderr);
+    if err.contains("-128") {
+        Err("Cancelled — password not entered.".to_string())
+    } else {
+        Err(format!("Couldn't add {}: {}", ip, err.trim()))
+    }
+}
+
+/// Launch another independent simulator window bound to `bind` (e.g.
+/// `192.168.0.150:9100`). Inside a `.app` bundle we use `open -n` so macOS
+/// treats it as a separate app (own Dock tile + window); otherwise we exec the
+/// binary directly (e.g. `cargo run`).
+fn spawn_another_instance(bind: &str) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let app_bundle = exe
+        .ancestors()
+        .nth(3)
+        .filter(|p| p.extension().map(|e| e == "app").unwrap_or(false));
+    let result = if let Some(app) = app_bundle {
+        std::process::Command::new("open")
+            .arg("-n")
+            .arg(app)
+            .arg("--args")
+            .arg("--bind")
+            .arg(bind)
+            .spawn()
+    } else {
+        std::process::Command::new(&exe)
+            .arg("--bind")
+            .arg(bind)
+            .spawn()
+    };
+    result
+        .map(|_| ())
+        .map_err(|e| format!("Couldn't launch: {}", e))
 }
 
 /// Load the bundled AppIcon.icns into a retained NSImage*. Returns 0 on failure.
@@ -1873,8 +2136,9 @@ fn apply_dock_icon(image_ptr: usize) {
 
 struct VirtualEscPosApp {
     state: AppState,
-    /// Primary LAN IP, shown in the UI so the address a POS finds is visible.
-    lan_ip: String,
+    /// The `host:port` to show in the title/UI so the address a POS sends to is
+    /// visible. Mirrors the actual bind target (LAN IP substituted for wildcard).
+    listen_addr: String,
     /// Retained NSImage* for the Dock icon, re-applied every frame because winit
     /// keeps resetting the running app's Dock tile to a default icon.
     #[cfg(target_os = "macos")]
@@ -1904,13 +2168,26 @@ struct VirtualEscPosApp {
     /// receipt has arrived (lets a script turn ESC/POS input into an image file).
     autoshot: bool,
     autoshot_fired: bool,
+    /// "New printer" popover: opens another simulator window bound to a fresh IP
+    /// on the same port, adding the IP via an admin prompt (no Terminal).
+    show_new_printer: bool,
+    /// Editable target IP for the new instance.
+    new_printer_ip: String,
+    /// `(interface, netmask)` the alias is added to; computed when the popover opens.
+    new_printer_iface: Option<(String, String)>,
+    /// Result of the last add/open attempt: `(success, message)`.
+    new_printer_status: Option<(bool, String)>,
+    /// Receiver for the background add-alias + spawn worker; `Some` while in flight.
+    new_printer_pending: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// Receiver for the background "find a free IP" scan; `Some` while scanning.
+    new_printer_scan: Option<std::sync::mpsc::Receiver<Option<String>>>,
 }
 
 impl VirtualEscPosApp {
-    fn new(cc: &eframe::CreationContext, state: AppState) -> Self {
+    fn new(cc: &eframe::CreationContext, state: AppState, listen_addr: String) -> Self {
         Self {
             state,
-            lan_ip: detect_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string()),
+            listen_addr,
             #[cfg(target_os = "macos")]
             dock_icon_ptr: load_app_icon(),
             shot: ScreenshotSettings::load(),
@@ -1926,6 +2203,12 @@ impl VirtualEscPosApp {
             shot_painter: None,
             autoshot: std::env::var_os("ESCPRESSO_AUTOSHOT").is_some(),
             autoshot_fired: false,
+            show_new_printer: false,
+            new_printer_ip: String::new(),
+            new_printer_iface: None,
+            new_printer_status: None,
+            new_printer_pending: None,
+            new_printer_scan: None,
         }
     }
 }
@@ -1967,9 +2250,10 @@ impl eframe::App for VirtualEscPosApp {
 
         let mut current_paper_size = *self.state.paper_size.lock().unwrap();
         let mut paper_size_changed = false;
-        let lan_ip = self.lan_ip.clone();
-        // Captured rect of the gear button so the popover can anchor under it.
+        let listen_addr = self.listen_addr.clone();
+        // Captured rects so popovers can anchor under their trigger buttons.
         let mut gear_rect: Option<egui::Rect> = None;
+        let mut new_printer_rect: Option<egui::Rect> = None;
 
         egui::TopBottomPanel::top("menu_bar")
             .frame(
@@ -2072,13 +2356,32 @@ impl eframe::App for VirtualEscPosApp {
                         }
                     });
 
+                    // Open another simulator window on a new IP (same port).
+                    let plus = ui
+                        .button("+ New printer")
+                        .on_hover_text("Run another simulator on a new IP, same port");
+                    if plus.clicked() {
+                        self.show_new_printer = !self.show_new_printer;
+                        if self.show_new_printer {
+                            if let Some(ip) = detect_lan_ip() {
+                                self.new_printer_iface = iface_for_ip(&ip);
+                                // Instant guess, then auto-scan for a verified-free IP.
+                                if self.new_printer_ip.is_empty() {
+                                    self.new_printer_ip = suggest_alias_ip(&ip);
+                                }
+                            }
+                            self.start_ip_scan();
+                        }
+                    }
+                    new_printer_rect = Some(plus.rect);
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.colored_label(
                             egui::Color32::DARK_GRAY,
                             format!(
-                                "{}cpl  |  {}:9100",
+                                "{}cpl  |  {}",
                                 current_paper_size.chars_per_line(),
-                                lan_ip
+                                listen_addr
                             ),
                         );
                         ui.separator();
@@ -2144,7 +2447,7 @@ impl eframe::App for VirtualEscPosApp {
                                             ui.add_space(10.0);
                                             ui.colored_label(
                                                 egui::Color32::GRAY,
-                                                format!("Send print jobs to {}:9100", lan_ip),
+                                                format!("Send print jobs to {}", listen_addr),
                                             );
                                             if paper_size_changed {
                                                 ui.add_space(5.0);
@@ -2185,6 +2488,65 @@ impl eframe::App for VirtualEscPosApp {
                             .show(ui, |ui| {
                                 ui.set_width(POPOVER_W);
                                 self.screenshot_settings_ui(ui);
+                            });
+                    });
+            }
+        }
+
+        // Collect the result of the background add-alias + spawn worker, if any
+        // (done in two steps to avoid holding a borrow while reassigning).
+        let mut new_printer_done: Option<Result<String, String>> = None;
+        if let Some(rx) = &self.new_printer_pending {
+            if let Ok(res) = rx.try_recv() {
+                new_printer_done = Some(res);
+            }
+        }
+        if let Some(res) = new_printer_done {
+            self.new_printer_pending = None;
+            match res {
+                Ok(msg) => {
+                    self.new_printer_status = Some((true, msg));
+                    // Auto-pick the next free address so adding several is quick.
+                    self.start_ip_scan();
+                }
+                Err(e) => self.new_printer_status = Some((false, e)),
+            }
+        }
+
+        // Collect the result of the background "find a free IP" scan, if any.
+        let mut scan_done: Option<Option<String>> = None;
+        if let Some(rx) = &self.new_printer_scan {
+            if let Ok(res) = rx.try_recv() {
+                scan_done = Some(res);
+            }
+        }
+        if let Some(res) = scan_done {
+            self.new_printer_scan = None;
+            match res {
+                Some(ip) => {
+                    self.new_printer_ip = ip;
+                    self.new_printer_status = Some((true, "Auto-selected a free address.".into()));
+                }
+                None => {
+                    self.new_printer_status =
+                        Some((false, "Couldn't auto-find a free IP — enter one.".into()));
+                }
+            }
+        }
+
+        if self.show_new_printer {
+            if let Some(rect) = new_printer_rect {
+                const NP_W: f32 = 320.0;
+                egui::Area::new(egui::Id::new("new_printer_popover"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(egui::pos2(rect.left(), rect.bottom() + 6.0))
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(&ctx.style())
+                            .inner_margin(egui::Margin::same(14.0))
+                            .rounding(egui::Rounding::same(10.0))
+                            .show(ui, |ui| {
+                                ui.set_width(NP_W);
+                                self.new_printer_ui(ui);
                             });
                     });
             }
@@ -2502,26 +2864,43 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
+    if std::env::args().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return Ok(());
+    }
     let debug = std::env::var("DEBUG").is_ok();
+    // Where the RAW printer port listens. Defaults to 0.0.0.0:9100 (every
+    // interface, single instance). Pass `--bind <ip>` to run several copies at
+    // once, each on the same port but a different local IP.
+    let bind_addr = parse_bind_addr();
+    let display_addr = display_addr_for(&bind_addr);
     let state = AppState::new();
     let state_clone = state.clone();
 
+    let server_addr = bind_addr.clone();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let listener = match TcpListener::bind("0.0.0.0:9100").await {
+            let (_, port) = split_host_port(&server_addr);
+            let listener = match TcpListener::bind(&server_addr).await {
                 Ok(listener) => listener,
                 Err(e) => {
-                    eprintln!("ERROR: Failed to bind to port 9100: {}", e);
-                    eprintln!("Port 9100 is already in use. Please:");
-                    eprintln!("  1. Stop any other escpresso instances");
-                    eprintln!("  2. Check for other applications using port 9100:");
-                    eprintln!("     lsof -i :9100");
-                    eprintln!("     netstat -tulpn | grep 9100");
+                    eprintln!("ERROR: Failed to bind to {}: {}", server_addr, e);
+                    eprintln!("Could not listen on {}. Common causes:", server_addr);
+                    eprintln!("  - Address already in use: stop the other instance, or");
+                    eprintln!("    check what holds it:  lsof -i :{}", port);
+                    eprintln!("  - Can't assign requested address: the IP isn't on this Mac.");
+                    eprintln!(
+                        "    Add it first, e.g.:  sudo ifconfig en0 alias <ip> 255.255.255.0 up"
+                    );
+                    eprintln!("  Tip: to run several simulators, bind each to a different IP on");
+                    eprintln!(
+                        "       the same port, e.g. --bind 192.168.1.50 and --bind 192.168.1.51"
+                    );
                     std::process::exit(1);
                 }
             };
-            println!("TCP Server listening on 0.0.0.0:9100");
+            println!("TCP Server listening on {}", server_addr);
             if debug {
                 eprintln!("[DEBUG] Debug mode enabled");
             }
@@ -2546,13 +2925,12 @@ fn main() -> Result<()> {
     });
 
     let default_width = PaperSize::Size80mm.width_px();
-    let lan_ip = detect_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([default_width + 40.0, 800.0]) // Receipt width + padding
             .with_title(format!(
-                "StoreHub LAN Thermal Printer Simulator   —   {}:9100",
-                lan_ip
+                "StoreHub LAN Thermal Printer Simulator   —   {}",
+                display_addr
             )),
         ..Default::default()
     };
@@ -2560,9 +2938,35 @@ fn main() -> Result<()> {
     eframe::run_native(
         "StoreHub LAN Thermal Printer Simulator",
         options,
-        Box::new(move |cc| Ok(Box::new(VirtualEscPosApp::new(cc, state)))),
+        Box::new(move |cc| Ok(Box::new(VirtualEscPosApp::new(cc, state, display_addr)))),
     )
     .map_err(|e| anyhow::anyhow!("Failed to run app: {}", e))
+}
+
+/// Print CLI usage. Kept terse — the app is primarily a GUI.
+fn print_help() {
+    println!(
+        "StoreHub LAN Thermal Printer Simulator (escpresso)\n\
+         \n\
+         USAGE:\n\
+         \x20   escpresso [--bind <ip>[:<port>]]\n\
+         \n\
+         OPTIONS:\n\
+         \x20   --bind <addr>   Address for the RAW printer port. Forms: IP, IP:PORT, :PORT.\n\
+         \x20                   Default: 0.0.0.0:{port} (all interfaces, single instance).\n\
+         \x20   --lan-ip        Print the detected LAN IP and exit.\n\
+         \x20   -h, --help      Show this help.\n\
+         \n\
+         RUN MULTIPLE SIMULATORS ON ONE MAC:\n\
+         \x20   Each instance must bind a different local IP on the SAME port {port}.\n\
+         \x20   1. Give the Mac extra IPs (real NIC, or alias):\n\
+         \x20        sudo ifconfig en0 alias 192.168.1.51 255.255.255.0 up\n\
+         \x20   2. Launch one process per IP (open -n starts a second copy of the .app):\n\
+         \x20        open -n \"StoreHub LAN Thermal Printer Simulator.app\" --args --bind 192.168.1.50\n\
+         \x20        open -n \"StoreHub LAN Thermal Printer Simulator.app\" --args --bind 192.168.1.51\n\
+         \x20   Point each POS at the matching IP:{port}.",
+        port = DEFAULT_PORT
+    );
 }
 
 /// Draw all receipt elements into `ui`. Shared by the live on-screen preview
@@ -3278,6 +3682,164 @@ impl VirtualEscPosApp {
     }
 
     /// The screenshot settings popover body.
+    /// Popover body for "New printer": pick an IP and open another window on it.
+    fn new_printer_ui(&mut self, ui: &mut egui::Ui) {
+        let gray = egui::Color32::from_gray(120);
+        let pending = self.new_printer_pending.is_some();
+
+        // Header with close button.
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("New printer").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("\u{00D7}").color(gray).size(18.0))
+                            .frame(false),
+                    )
+                    .on_hover_text("Close")
+                    .clicked()
+                {
+                    self.show_new_printer = false;
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new("Opens another simulator window on a new IP, same port 9100.")
+                .small()
+                .color(gray),
+        );
+        ui.add_space(10.0);
+
+        // IP field — auto-filled by a background scan; a ↻ button re-scans, and
+        // the field stays editable for a manual override.
+        let scanning = self.new_printer_scan.is_some();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("NEW IP ADDRESS").small().color(gray));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !scanning && !pending,
+                        egui::Button::new("\u{21BB}").frame(false),
+                    )
+                    .on_hover_text("Find another free IP")
+                    .clicked()
+                {
+                    self.start_ip_scan();
+                }
+            });
+        });
+        ui.add_space(3.0);
+        ui.add_enabled(
+            !pending && !scanning,
+            egui::TextEdit::singleline(&mut self.new_printer_ip)
+                .desired_width(f32::INFINITY)
+                .font(egui::TextStyle::Monospace),
+        );
+        if scanning {
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(12.0));
+                ui.label(
+                    egui::RichText::new("Finding a free IP on your network…")
+                        .small()
+                        .color(gray),
+                );
+            });
+        } else if let Some((iface, netmask)) = &self.new_printer_iface {
+            ui.add_space(3.0);
+            ui.label(
+                egui::RichText::new(format!("on {} · netmask {}", iface, netmask))
+                    .small()
+                    .color(gray),
+            );
+        }
+        ui.add_space(12.0);
+
+        // Action: spinner while the admin prompt/spawn runs, else the button.
+        let valid = self
+            .new_printer_ip
+            .trim()
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok();
+        if pending {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new());
+                ui.label(
+                    egui::RichText::new("Waiting for your password…")
+                        .small()
+                        .color(gray),
+                );
+            });
+        } else if ui
+            .add_enabled(
+                valid && !scanning,
+                egui::Button::new("Add IP & open window"),
+            )
+            .clicked()
+        {
+            self.start_new_printer();
+        }
+
+        // Last result.
+        if let Some((ok, msg)) = &self.new_printer_status {
+            ui.add_space(8.0);
+            let color = if *ok {
+                egui::Color32::from_rgb(0x1f, 0x7d, 0x45)
+            } else {
+                egui::Color32::from_rgb(0xb0, 0x3a, 0x2e)
+            };
+            ui.label(egui::RichText::new(msg).small().color(color));
+        }
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(
+                "Asks for your Mac password to add the address \
+                 (temporary — it resets on restart).",
+            )
+            .small()
+            .color(egui::Color32::from_gray(150)),
+        );
+    }
+
+    /// Kick off a background scan for a free LAN IP; the result is polled in
+    /// `update` and auto-filled into the field. Non-blocking so the UI stays live.
+    fn start_ip_scan(&mut self) {
+        let base = match detect_lan_ip() {
+            Some(ip) => ip,
+            None => return,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.new_printer_scan = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(find_free_ip(&base));
+        });
+    }
+
+    /// Kick off the add-alias + spawn worker on a background thread so the
+    /// admin password dialog doesn't freeze the UI. Result is polled in `update`.
+    fn start_new_printer(&mut self) {
+        let ip = self.new_printer_ip.trim().to_string();
+        let (iface, netmask) = self
+            .new_printer_iface
+            .clone()
+            .unwrap_or_else(|| ("en0".to_string(), "255.255.255.0".to_string()));
+        let already_present = local_ipv4_addrs().iter().any(|a| a == &ip);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.new_printer_pending = Some(rx);
+        self.new_printer_status = None;
+        std::thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                if !already_present {
+                    add_ip_alias(&iface, &ip, &netmask)?;
+                }
+                spawn_another_instance(&format!("{}:9100", ip))?;
+                Ok(format!("Opened a printer at {}:9100", ip))
+            })();
+            let _ = tx.send(result);
+        });
+    }
+
     fn screenshot_settings_ui(&mut self, ui: &mut egui::Ui) {
         let gray = egui::Color32::from_gray(120);
 
@@ -3499,6 +4061,85 @@ mod screenshot_tests {
         // No {seq} token -> always 1
         assert_eq!(next_sequence(&dir, "{name}-{date}", &v), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_wildcard_9100() {
+        assert_eq!(normalize_bind(None), "0.0.0.0:9100");
+        assert_eq!(normalize_bind(Some(String::new())), "0.0.0.0:9100");
+    }
+
+    #[test]
+    fn bare_ip_gets_default_port() {
+        assert_eq!(
+            normalize_bind(Some("192.168.1.51".into())),
+            "192.168.1.51:9100"
+        );
+    }
+
+    #[test]
+    fn ip_with_port_is_preserved() {
+        assert_eq!(
+            normalize_bind(Some("192.168.1.51:9101".into())),
+            "192.168.1.51:9101"
+        );
+    }
+
+    #[test]
+    fn colon_port_only_binds_wildcard() {
+        assert_eq!(normalize_bind(Some(":9101".into())), "0.0.0.0:9101");
+    }
+
+    #[test]
+    fn split_host_port_defaults_missing_port() {
+        assert_eq!(
+            split_host_port("192.168.1.51:9100"),
+            ("192.168.1.51", "9100")
+        );
+        assert_eq!(split_host_port("192.168.1.51"), ("192.168.1.51", "9100"));
+    }
+
+    #[test]
+    fn display_keeps_explicit_ip() {
+        // An explicit IP is shown as-is (no LAN-IP substitution).
+        assert_eq!(display_addr_for("192.168.1.51:9100"), "192.168.1.51:9100");
+        assert_eq!(display_addr_for("192.168.1.51"), "192.168.1.51:9100");
+    }
+
+    #[test]
+    fn hex_netmask_converts() {
+        assert_eq!(
+            hex_netmask_to_dotted("0xffffff00").as_deref(),
+            Some("255.255.255.0")
+        );
+        assert_eq!(
+            hex_netmask_to_dotted("0xffff0000").as_deref(),
+            Some("255.255.0.0")
+        );
+        // Not a hex netmask (e.g. Linux dotted form) -> None, caller falls back.
+        assert_eq!(hex_netmask_to_dotted("255.0.0.0"), None);
+    }
+
+    #[test]
+    fn suggest_alias_ip_stays_on_subnet() {
+        assert_eq!(suggest_alias_ip("192.168.0.104"), "192.168.0.150");
+        // Avoid suggesting the host's own address when it is already .150.
+        assert_eq!(suggest_alias_ip("192.168.0.150"), "192.168.0.151");
+    }
+
+    #[test]
+    fn is_mac_recognizes_real_macs_only() {
+        assert!(is_mac("a1:b2:c3:d4:e5:f6"));
+        assert!(is_mac("0:1:2:3:4:5")); // arp prints single-digit groups
+        assert!(!is_mac("(incomplete)"));
+        assert!(!is_mac("192.168.0.150"));
+        assert!(!is_mac("a1:b2:c3:d4:e5")); // only 5 groups
+        assert!(!is_mac("zz:b2:c3:d4:e5:f6")); // non-hex
     }
 }
 
