@@ -1740,6 +1740,7 @@ struct AppState {
     elements: Arc<Mutex<Vec<ReceiptElement>>>,
     connections: Arc<Mutex<Vec<String>>>,
     paper_size: Arc<Mutex<PaperSize>>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
 }
 
 impl AppState {
@@ -1748,6 +1749,17 @@ impl AppState {
             elements: Arc::new(Mutex::new(Vec::new())),
             connections: Arc::new(Mutex::new(Vec::new())),
             paper_size: Arc::new(Mutex::new(PaperSize::Size80mm)),
+            repaint_ctx: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn set_repaint_context(&self, ctx: &egui::Context) {
+        *self.repaint_ctx.lock().unwrap() = Some(ctx.clone());
+    }
+
+    fn request_repaint(&self) {
+        if let Some(ctx) = self.repaint_ctx.lock().unwrap().as_ref() {
+            ctx.request_repaint();
         }
     }
 }
@@ -1812,6 +1824,10 @@ fn detect_lan_ip() -> Option<String> {
 
 /// Default RAW/JetDirect thermal-printer port; the de-facto standard a POS sends to.
 const DEFAULT_PORT: &str = "9100";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const POPOVER_EDGE_MARGIN: f32 = 8.0;
+const POPOVER_FRAME_MARGIN: f32 = 14.0;
+const POPOVER_GAP: f32 = 6.0;
 
 /// Parse `--bind <addr>` (or `--bind=<addr>`) into a normalized `host:port`.
 ///
@@ -2234,6 +2250,7 @@ impl VirtualEscPosApp {
         listen_addr: String,
         cleanup_alias: Option<String>,
     ) -> Self {
+        state.set_repaint_context(&cc.egui_ctx);
         Self {
             state,
             listen_addr,
@@ -2268,7 +2285,6 @@ impl eframe::App for VirtualEscPosApp {
         // winit resets the Dock tile every frame; re-assert our icon each frame.
         #[cfg(target_os = "macos")]
         apply_dock_icon(self.dock_icon_ptr);
-        ctx.request_repaint();
 
         // Cmd+S / Ctrl+S saves the receipt as a PNG using the current settings.
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
@@ -2305,13 +2321,14 @@ impl eframe::App for VirtualEscPosApp {
         let mut gear_rect: Option<egui::Rect> = None;
         let mut new_printer_rect: Option<egui::Rect> = None;
 
-        egui::TopBottomPanel::top("menu_bar")
+        let menu_out = egui::TopBottomPanel::top("menu_bar")
             .frame(
                 egui::Frame::none()
                     .fill(egui::Color32::WHITE)
-                    .inner_margin(4.0),
+                    .inner_margin(egui::Margin::symmetric(8.0, 6.0)),
             )
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 ui.horizontal(|ui| {
                     ui.scope(|ui| {
                         let style = ui.style_mut();
@@ -2426,15 +2443,6 @@ impl eframe::App for VirtualEscPosApp {
                     new_printer_rect = Some(plus.rect);
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.colored_label(
-                            egui::Color32::DARK_GRAY,
-                            format!(
-                                "{}cpl  |  {}",
-                                current_paper_size.chars_per_line(),
-                                listen_addr
-                            ),
-                        );
-                        ui.separator();
                         // Gear toggles the screenshot settings popover (shows active).
                         let gear = shot_icon_toggle(ui, "\u{2699}", self.show_shot_settings);
                         if gear.clicked() {
@@ -2447,7 +2455,20 @@ impl eframe::App for VirtualEscPosApp {
                         }
                     });
                 });
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        egui::Color32::DARK_GRAY,
+                        format!(
+                            "v{}  |  {} cpl  |  {}",
+                            APP_VERSION,
+                            current_paper_size.chars_per_line(),
+                            listen_addr
+                        ),
+                    );
+                });
             });
+        let menu_rect = menu_out.response.rect;
 
         // Clear receipt when paper size changes
         if paper_size_changed {
@@ -2526,14 +2547,17 @@ impl eframe::App for VirtualEscPosApp {
         if self.show_shot_settings {
             if let Some(rect) = gear_rect {
                 const POPOVER_W: f32 = 330.0;
-                let right = rect.right().max(POPOVER_W + 8.0);
-                let pos = egui::pos2(right - POPOVER_W, rect.bottom() + 6.0);
+                let pos = popover_pos_below_right_aligned(
+                    rect,
+                    popover_outer_width(POPOVER_W),
+                    menu_rect,
+                );
                 egui::Area::new(egui::Id::new("shot_popover"))
                     .order(egui::Order::Foreground)
                     .fixed_pos(pos)
                     .show(ctx, |ui| {
                         egui::Frame::popup(&ctx.style())
-                            .inner_margin(egui::Margin::same(14.0))
+                            .inner_margin(egui::Margin::same(POPOVER_FRAME_MARGIN))
                             .rounding(egui::Rounding::same(10.0))
                             .show(ui, |ui| {
                                 ui.set_width(POPOVER_W);
@@ -2587,12 +2611,14 @@ impl eframe::App for VirtualEscPosApp {
         if self.show_new_printer {
             if let Some(rect) = new_printer_rect {
                 const NP_W: f32 = 320.0;
+                let pos =
+                    popover_pos_below_left_aligned(rect, popover_outer_width(NP_W), menu_rect);
                 egui::Area::new(egui::Id::new("new_printer_popover"))
                     .order(egui::Order::Foreground)
-                    .fixed_pos(egui::pos2(rect.left(), rect.bottom() + 6.0))
+                    .fixed_pos(pos)
                     .show(ctx, |ui| {
                         egui::Frame::popup(&ctx.style())
-                            .inner_margin(egui::Margin::same(14.0))
+                            .inner_margin(egui::Margin::same(POPOVER_FRAME_MARGIN))
                             .rounding(egui::Rounding::same(10.0))
                             .show(ui, |ui| {
                                 ui.set_width(NP_W);
@@ -2851,6 +2877,7 @@ async fn handle_client(
         let mut connections = state.connections.lock().unwrap();
         connections.push(format!("Connected: {}", addr));
     }
+    state.request_repaint();
 
     let mut renderer = EscPosRenderer::new(debug);
     let mut buffer = vec![0u8; 8192];
@@ -2872,6 +2899,8 @@ async fn handle_client(
             Ok(0) => {
                 let mut connections = state.connections.lock().unwrap();
                 connections.retain(|c| !c.contains(&addr.to_string()));
+                drop(connections);
+                state.request_repaint();
                 break;
             }
             Ok(n) => {
@@ -2911,6 +2940,8 @@ async fn handle_client(
                 if !new_elements.is_empty() {
                     let mut elements = state.elements.lock().unwrap();
                     elements.extend(new_elements);
+                    drop(elements);
+                    state.request_repaint();
                 }
             }
             Err(e) => {
@@ -3004,8 +3035,8 @@ fn main() -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([default_width + 40.0, 800.0]) // Receipt width + padding
             .with_title(format!(
-                "StoreHub LAN Thermal Printer Simulator   —   {}",
-                display_addr
+                "StoreHub LAN Thermal Printer Simulator v{}   —   {}",
+                APP_VERSION, display_addr
             )),
         ..Default::default()
     };
@@ -3028,7 +3059,7 @@ fn main() -> Result<()> {
 /// Print CLI usage. Kept terse — the app is primarily a GUI.
 fn print_help() {
     println!(
-        "StoreHub LAN Thermal Printer Simulator (escpresso)\n\
+        "StoreHub LAN Thermal Printer Simulator v{version} (escpresso)\n\
          \n\
          USAGE:\n\
          \x20   escpresso [--bind <ip>[:<port>]]\n\
@@ -3048,6 +3079,7 @@ fn print_help() {
          \x20        open -n \"StoreHub LAN Thermal Printer Simulator.app\" --args --bind 192.168.1.50\n\
          \x20        open -n \"StoreHub LAN Thermal Printer Simulator.app\" --args --bind 192.168.1.51\n\
          \x20   Point each POS at the matching IP:{port}.",
+        version = APP_VERSION,
         port = DEFAULT_PORT
     );
 }
@@ -3893,9 +3925,11 @@ impl VirtualEscPosApp {
             None => return,
         };
         let (tx, rx) = std::sync::mpsc::channel();
+        let state = self.state.clone();
         self.new_printer_scan = Some(rx);
         std::thread::spawn(move || {
             let _ = tx.send(find_free_ip(&base));
+            state.request_repaint();
         });
     }
 
@@ -3912,6 +3946,7 @@ impl VirtualEscPosApp {
         // never clean up a pre-existing address the user/IT configured.
         let owns_alias = !already_present;
         let (tx, rx) = std::sync::mpsc::channel();
+        let state = self.state.clone();
         self.new_printer_pending = Some(rx);
         self.new_printer_status = None;
         std::thread::spawn(move || {
@@ -3923,6 +3958,7 @@ impl VirtualEscPosApp {
                 Ok(format!("Opened a printer at {}:9100", ip))
             })();
             let _ = tx.send(result);
+            state.request_repaint();
         });
     }
 
@@ -4264,6 +4300,34 @@ fn shot_icon_toggle(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Respo
         .stroke(stroke)
         .rounding(egui::Rounding::same(5.0)),
     )
+}
+
+fn popover_outer_width(content_width: f32) -> f32 {
+    content_width + POPOVER_FRAME_MARGIN * 2.0
+}
+
+fn popover_pos_below_left_aligned(
+    trigger: egui::Rect,
+    outer_width: f32,
+    bounds: egui::Rect,
+) -> egui::Pos2 {
+    let x = clamp_popover_x(trigger.left(), outer_width, bounds);
+    egui::pos2(x, trigger.bottom() + POPOVER_GAP)
+}
+
+fn popover_pos_below_right_aligned(
+    trigger: egui::Rect,
+    outer_width: f32,
+    bounds: egui::Rect,
+) -> egui::Pos2 {
+    let x = clamp_popover_x(trigger.right() - outer_width, outer_width, bounds);
+    egui::pos2(x, trigger.bottom() + POPOVER_GAP)
+}
+
+fn clamp_popover_x(x: f32, outer_width: f32, bounds: egui::Rect) -> f32 {
+    let min_x = bounds.left() + POPOVER_EDGE_MARGIN;
+    let max_x = (bounds.right() - outer_width - POPOVER_EDGE_MARGIN).max(min_x);
+    x.clamp(min_x, max_x)
 }
 
 /// A segmented-control button: dark when selected, light otherwise.
