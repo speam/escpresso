@@ -1,5 +1,10 @@
 # escpresso — 项目约定（StoreHub LAN Thermal Printer Simulator）
 
+## 分支策略（只用 main）
+- **所有开发直接在 `main` 上进行**，不再开 feature / fix 分支，也不走 PR 流程。
+- 远端认 `fork`（`speam/escpresso`），`main` 跟踪 `fork/main`。
+- `origin`（`jflaflamme/escpresso`）是上游原作者仓库，**只读，绝不往它推送**。
+
 ## 面向用户的功能变更（必做）
 - 新增或修改**面向用户**的功能后，必须同步更新 `packaging/README-team.txt`
   （随 DMG 分发的用户说明），保持**简洁实用**——覆盖怎么用即可，不堆实现细节。
