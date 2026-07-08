@@ -1741,6 +1741,10 @@ struct AppState {
     connections: Arc<Mutex<Vec<String>>>,
     paper_size: Arc<Mutex<PaperSize>>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    /// When the most recent element landed. A receipt arrives over several TCP
+    /// reads, so a non-empty `elements` only means one has *started*; this is how
+    /// a caller tells "still streaming" from "finished".
+    last_element_at: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 impl AppState {
@@ -1750,6 +1754,7 @@ impl AppState {
             connections: Arc::new(Mutex::new(Vec::new())),
             paper_size: Arc::new(Mutex::new(PaperSize::Size80mm)),
             repaint_ctx: Arc::new(Mutex::new(None)),
+            last_element_at: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1761,6 +1766,26 @@ impl AppState {
         if let Some(ctx) = self.repaint_ctx.lock().unwrap().as_ref() {
             ctx.request_repaint();
         }
+    }
+
+    /// Called by the socket thread each time new elements are appended.
+    fn note_element_arrival(&self) {
+        *self.last_element_at.lock().unwrap() = Some(std::time::Instant::now());
+    }
+
+    /// Drop the receipt and forget when it last grew.
+    fn clear_receipt(&self) {
+        self.elements.lock().unwrap().clear();
+        *self.last_element_at.lock().unwrap() = None;
+    }
+
+    /// How long since the last element arrived, or `None` if the receipt is empty.
+    fn receipt_idle_for(&self) -> Option<std::time::Duration> {
+        self.last_element_at
+            .lock()
+            .unwrap()
+            .map(|t| t.elapsed())
+            .filter(|_| !self.elements.lock().unwrap().is_empty())
     }
 }
 
@@ -2425,7 +2450,7 @@ impl eframe::App for VirtualEscPosApp {
                             egui::Color32::from_rgb(210, 210, 210);
 
                         if ui.button("Clear").clicked() {
-                            self.state.elements.lock().unwrap().clear();
+                            self.state.clear_receipt();
                         }
                     });
 
@@ -2486,7 +2511,7 @@ impl eframe::App for VirtualEscPosApp {
 
         // Clear receipt when paper size changes
         if paper_size_changed {
-            self.state.elements.lock().unwrap().clear();
+            self.state.clear_receipt();
         }
 
         egui::CentralPanel::default()
@@ -2642,11 +2667,18 @@ impl eframe::App for VirtualEscPosApp {
             }
         }
 
-        // Automation hook: auto-capture once a receipt is present.
-        if self.autoshot && !self.autoshot_fired && !self.state.elements.lock().unwrap().is_empty()
-        {
-            self.autoshot_fired = true;
-            self.pending_capture = true;
+        // Automation hook: auto-capture once a receipt has finished arriving.
+        if self.autoshot && !self.autoshot_fired {
+            match autoshot_step(self.state.receipt_idle_for()) {
+                AutoshotStep::Wait => {}
+                // Nothing else may ask for a repaint while the receipt is quiet, so
+                // schedule the frame that will fire the capture.
+                AutoshotStep::CheckAgainIn(d) => ctx.request_repaint_after(d),
+                AutoshotStep::Fire => {
+                    self.autoshot_fired = true;
+                    self.pending_capture = true;
+                }
+            }
         }
 
         // Start a requested capture after the central panel has rendered this frame,
@@ -2967,6 +2999,7 @@ async fn handle_client(
                     let mut elements = state.elements.lock().unwrap();
                     elements.extend(new_elements);
                     drop(elements);
+                    state.note_element_arrival();
                     state.request_repaint();
                 }
             }
@@ -3383,6 +3416,35 @@ const TILE_H_PX: u32 = 2048;
 /// Upper bound on total exported pixels. Past this the scale is reduced (never
 /// below 1x, which is the receipt's true size and must always be exportable).
 const MAX_TOTAL_PX: f64 = 300e6;
+
+/// How long a receipt must stop growing before `ESCPRESSO_AUTOSHOT` captures it.
+///
+/// A receipt is parsed and appended one TCP read at a time, so the moment
+/// `elements` becomes non-empty it is usually still streaming in. Capturing then
+/// saves whatever arrived in the first few kilobytes. Waiting for a quiet spell
+/// also covers a POS that holds the connection open after printing, which a
+/// close-of-socket signal would not.
+const AUTOSHOT_QUIET: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// What the autoshot hook should do this frame, given how long the receipt has
+/// been idle (`None` = nothing has arrived yet).
+#[derive(Debug, PartialEq, Eq)]
+enum AutoshotStep {
+    /// No receipt yet — nothing to schedule.
+    Wait,
+    /// Still streaming in; look again after this long.
+    CheckAgainIn(std::time::Duration),
+    /// The receipt has settled: capture it.
+    Fire,
+}
+
+fn autoshot_step(idle: Option<std::time::Duration>) -> AutoshotStep {
+    match idle {
+        None => AutoshotStep::Wait,
+        Some(idle) if idle >= AUTOSHOT_QUIET => AutoshotStep::Fire,
+        Some(idle) => AutoshotStep::CheckAgainIn(AUTOSHOT_QUIET - idle),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NamingPreset {
@@ -4689,6 +4751,71 @@ mod screenshot_tests {
         });
         assert!(r.is_err(), "truncated capture must not succeed");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn autoshot_waits_for_an_empty_receipt() {
+        assert_eq!(autoshot_step(None), AutoshotStep::Wait);
+    }
+
+    #[test]
+    fn autoshot_does_not_fire_on_a_receipt_still_streaming_in() {
+        // The old hook fired the instant `elements` went non-empty, which for a
+        // long receipt is after only the first TCP read — it captured a stub.
+        let step = autoshot_step(Some(std::time::Duration::from_millis(1)));
+        assert_eq!(
+            step,
+            AutoshotStep::CheckAgainIn(AUTOSHOT_QUIET - std::time::Duration::from_millis(1))
+        );
+    }
+
+    #[test]
+    fn autoshot_fires_once_the_receipt_goes_quiet() {
+        assert_eq!(autoshot_step(Some(AUTOSHOT_QUIET)), AutoshotStep::Fire);
+        assert_eq!(
+            autoshot_step(Some(AUTOSHOT_QUIET + std::time::Duration::from_secs(5))),
+            AutoshotStep::Fire
+        );
+    }
+
+    #[test]
+    fn autoshot_reschedules_only_for_the_time_left() {
+        // Each frame the wait shrinks; it never asks for a longer delay than remains.
+        for ms in [0u64, 100, 399] {
+            let idle = std::time::Duration::from_millis(ms);
+            match autoshot_step(Some(idle)) {
+                AutoshotStep::CheckAgainIn(d) => {
+                    assert_eq!(d, AUTOSHOT_QUIET - idle);
+                    assert!(d <= AUTOSHOT_QUIET);
+                }
+                other => panic!("expected a reschedule at {ms}ms, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn receipt_idle_tracks_arrivals_and_ignores_an_empty_receipt() {
+        let state = AppState::new();
+        // Nothing has arrived.
+        assert!(state.receipt_idle_for().is_none());
+
+        // A timestamp without any element must not look like a settled receipt,
+        // or autoshot would capture nothing.
+        state.note_element_arrival();
+        assert!(state.receipt_idle_for().is_none());
+
+        state
+            .elements
+            .lock()
+            .unwrap()
+            .push(ReceiptElement::Separator);
+        state.note_element_arrival();
+        let idle = state.receipt_idle_for().expect("receipt should be tracked");
+        assert!(idle < AUTOSHOT_QUIET, "a fresh arrival must not look quiet");
+
+        // Clearing forgets the receipt entirely.
+        state.clear_receipt();
+        assert!(state.receipt_idle_for().is_none());
     }
 
     #[test]

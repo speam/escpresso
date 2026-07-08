@@ -17,7 +17,7 @@ INSTALL
 USE ONE PRINTER
 ---------------
   The title bar shows the app version and this Mac's address, e.g.
-  "... v0.1.3 — 192.168.0.104:9100". The toolbar status line shows the same
+  "... v0.1.4 — 192.168.0.104:9100". The toolbar status line shows the same
   version and address. On the POS, add a LAN printer with that IP and port 9100.
   Print a receipt / kitchen docket -> it appears in the window instantly.
 
