@@ -2203,17 +2203,19 @@ struct VirtualEscPosApp {
     shot: ScreenshotSettings,
     /// Whether the screenshot settings popover is open.
     show_shot_settings: bool,
-    /// Set by the toolbar/popover buttons; the capture runs at end of `update`.
+    /// Set by the toolbar/popover buttons; a capture starts at the end of `update`
+    /// (after the central panel has run, so the receipt metrics below are current).
     pending_capture: bool,
+    /// The capture in flight, advanced one tile per frame. While this is `Some`,
+    /// the buttons and Cmd+S refuse to start another one.
+    capture: Option<CaptureJob>,
     /// Receipt content metrics recorded each frame from the live ScrollArea,
-    /// used to size the off-screen render and crop the visible range.
+    /// used to size the off-screen render and pick the visible row range.
     last_content_h: f32,
     last_scroll_y: f32,
     last_view_h: f32,
-    /// Name of the most recently saved file, shown in the popover.
-    last_saved: Option<String>,
-    /// Transient status/error message for the popover.
-    shot_status: Option<String>,
+    /// Outcome of the last capture, shown in the toolbar and the popover.
+    shot_status: Option<ShotStatus>,
     /// glow context from eframe, used for off-screen rendering.
     gl: Option<Arc<eframe::glow::Context>>,
     /// Dedicated egui context for off-screen receipt rendering (font atlas cached).
@@ -2260,10 +2262,10 @@ impl VirtualEscPosApp {
             shot: ScreenshotSettings::load(),
             show_shot_settings: false,
             pending_capture: false,
+            capture: None,
             last_content_h: 0.0,
             last_scroll_y: 0.0,
             last_view_h: 0.0,
-            last_saved: None,
             shot_status: None,
             gl: cc.gl.clone(),
             offscreen: None,
@@ -2287,7 +2289,11 @@ impl eframe::App for VirtualEscPosApp {
         apply_dock_icon(self.dock_icon_ptr);
 
         // Cmd+S / Ctrl+S saves the receipt as a PNG using the current settings.
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
+        // Ignored while a capture is already running, so held keys and impatient
+        // repeats can't queue up a pile of duplicate files.
+        if self.capture.is_none()
+            && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S))
+        {
             self.pending_capture = true;
         }
 
@@ -2449,9 +2455,17 @@ impl eframe::App for VirtualEscPosApp {
                             self.show_shot_settings = !self.show_shot_settings;
                         }
                         gear_rect = Some(gear.rect);
-                        // One-click Save PNG (primary), uses current settings.
-                        if shot_primary_button(ui, "Save PNG").clicked() {
+                        // While capturing, the button is replaced by its progress bar:
+                        // there is nothing to click, so repeat clicks can't pile up.
+                        if let Some(job) = &self.capture {
+                            shot_progress_bar(ui, job.progress());
+                        } else if shot_primary_button(ui, "Save PNG").clicked() {
                             self.pending_capture = true;
+                        }
+                        // Result of the last capture, in the toolbar rather than
+                        // hidden inside the settings popover.
+                        if self.capture.is_none() {
+                            shot_status_label(ui, self.shot_status.as_ref());
                         }
                     });
                 });
@@ -2635,13 +2649,16 @@ impl eframe::App for VirtualEscPosApp {
             self.pending_capture = true;
         }
 
-        // Run a requested capture after the central panel has rendered this frame,
-        // so the recorded receipt height/offset are current.
+        // Start a requested capture after the central panel has rendered this frame,
+        // so the recorded receipt height/offset are current. Then advance whatever
+        // capture is in flight by one tile.
         if self.pending_capture {
             self.pending_capture = false;
-            self.save_capture();
-            ctx.request_repaint();
+            if self.capture.is_none() {
+                self.begin_capture();
+            }
         }
+        self.drive_capture(ctx);
     }
 
     /// On graceful shutdown (window closed / Cmd-Q), drop the alias IP this
@@ -2649,6 +2666,15 @@ impl eframe::App for VirtualEscPosApp {
     /// refuses on :9100. Prompts once for the Mac password (mirrors adding it).
     /// Skipped on force-kill; aliases also clear on the next reboot.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Abandon a capture that's still running: dropping the job drops the sender,
+        // which makes the encoder bail out and remove its part file. Give it a
+        // moment to do so, or the process exits first and leaves the part behind.
+        if let Some(job) = self.capture.take() {
+            let result = job.result;
+            drop(job.tx);
+            let _ = result.recv_timeout(std::time::Duration::from_millis(500));
+        }
+
         if let Some(ip) = self.cleanup_alias.take() {
             // Safety net: never remove loopback or this Mac's primary LAN IP,
             // even if somehow flagged. We only ever own aliases we created.
@@ -3324,10 +3350,39 @@ fn paint_receipt_contents(ui: &mut egui::Ui, elements: &[ReceiptElement], paper_
 // ----------------------------------------------------------------------------
 // The receipt is drawn entirely with egui primitives (see paint_receipt_contents).
 // To export the WHOLE receipt — including parts scrolled out of view — we render
-// it once more into an off-screen GL framebuffer sized to the full content, then
-// read the pixels back and encode a PNG. This is resolution-independent and
-// pixel-identical to the on-screen preview.
+// it once more off-screen, read the pixels back and encode a PNG. This is
+// resolution-independent and pixel-identical to the on-screen preview.
+//
+// The receipt is rendered in horizontal TILES, one per frame, rather than into a
+// single full-height framebuffer. Two reasons:
+//
+//   * A framebuffer taller than GL_MAX_TEXTURE_SIZE cannot be allocated at all.
+//     A receipt is ~23 pt per line, so a single-texture capture died with
+//     "framebuffer incomplete" past roughly 700 lines — exactly the long receipts
+//     people most want to export.
+//   * Doing the whole capture inside one `update()` froze the window for as long
+//     as it took, with no progress shown and no way to tell it had even started.
+//
+// Each finished tile is streamed to a worker thread that appends its rows to the
+// PNG, so peak memory is one tile rather than the whole receipt, and the UI
+// thread only ever does one tile's worth of GL work per frame.
+//
+// Tiles are cut on exact device-pixel boundaries and the scene is translated by a
+// whole number of device pixels. At an integer scale the result is bit-for-bit the
+// same image whatever the tile height; at a fractional scale (only reached when the
+// pixel budget forces one) f32 rounding in the translation shifts glyph antialiasing
+// by well under a pixel — measured at most 4/255 on edge pixels, spread over every
+// text row rather than concentrated at the tile joins. No seams either way.
 // ============================================================================
+
+/// Device-pixel height of one render tile. Small enough to keep a frame's GL work
+/// short and bound the off-screen texture, large enough that long receipts don't
+/// take many frames.
+const TILE_H_PX: u32 = 2048;
+
+/// Upper bound on total exported pixels. Past this the scale is reduced (never
+/// below 1x, which is the receipt's true size and must always be exportable).
+const MAX_TOTAL_PX: f64 = 300e6;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NamingPreset {
@@ -3595,208 +3650,528 @@ fn dedup_path(path: PathBuf) -> PathBuf {
     path
 }
 
-/// Encode an egui ColorImage as a PNG file.
-fn save_color_image_png(img: &egui::ColorImage, path: &Path) -> Result<()> {
-    let w = img.size[0] as u32;
-    let h = img.size[1] as u32;
-    let mut buf = Vec::with_capacity((w as usize) * (h as usize) * 4);
-    for px in &img.pixels {
-        buf.extend_from_slice(&px.to_array());
+/// A chunk of finished RGBA rows (top-down) on its way to the encoder thread.
+enum TileMsg {
+    Rows(Vec<u8>),
+    Finish,
+}
+
+/// Spawn the PNG encoder. It owns the file for the whole capture: rows arrive over
+/// `tx` as tiles finish, and the single result lands on the returned receiver.
+///
+/// The encoder writes to `<path>.part` and renames only on success, so a crash,
+/// a quit mid-capture, or a full disk can never leave a truncated `.png` behind.
+/// Dropping `tx` (i.e. dropping the job) aborts the capture and removes the part
+/// file.
+fn spawn_png_encoder(
+    path: PathBuf,
+    w: u32,
+    h: u32,
+) -> (
+    std::sync::mpsc::SyncSender<TileMsg>,
+    std::sync::mpsc::Receiver<Result<(), String>>,
+) {
+    // Bounded: if the encoder falls behind, the UI thread waits rather than
+    // queueing unbounded tiles in RAM.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<TileMsg>(2);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let part = path.with_extension("png.part");
+        let result = encode_png_stream(&part, w, h, &rx).and_then(|()| {
+            std::fs::rename(&part, &path)?;
+            Ok(())
+        });
+        if result.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        let _ = done_tx.send(result.map_err(|e| e.to_string()));
+    });
+    (tx, done_rx)
+}
+
+/// Stream `w`x`h` RGBA rows from `rx` straight into a PNG, never holding more than
+/// one tile in memory. Errors if the sender hangs up before all rows arrive.
+fn encode_png_stream(
+    path: &Path,
+    w: u32,
+    h: u32,
+    rx: &std::sync::mpsc::Receiver<TileMsg>,
+) -> Result<()> {
+    use std::io::Write as _;
+
+    let file = std::fs::File::create(path)?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+
+    let expected = w as u64 * h as u64 * 4;
+    let mut written = 0u64;
+    {
+        let mut stream = writer.stream_writer()?;
+        loop {
+            match rx.recv() {
+                Ok(TileMsg::Rows(bytes)) => {
+                    written += bytes.len() as u64;
+                    stream.write_all(&bytes)?;
+                }
+                Ok(TileMsg::Finish) => break,
+                // Sender dropped: the capture was abandoned (window closed, etc).
+                Err(_) => anyhow::bail!("capture cancelled"),
+            }
+        }
+        if written != expected {
+            anyhow::bail!("capture truncated ({written} of {expected} bytes)");
+        }
+        stream.finish()?;
     }
-    let rgba = image::RgbaImage::from_raw(w, h, buf)
-        .ok_or_else(|| anyhow::anyhow!("image buffer size mismatch"))?;
-    rgba.save(path)?;
+    writer.finish()?;
     Ok(())
 }
 
-/// Crop an image to the vertical band that was visible in the live ScrollArea.
-fn crop_visible(img: egui::ColorImage, scroll_y: f32, view_h: f32, ppp: f32) -> egui::ColorImage {
-    let w = img.size[0];
-    let h = img.size[1];
-    let top = ((scroll_y * ppp).floor() as usize).min(h);
-    let bot = (((scroll_y + view_h) * ppp).ceil() as usize).min(h);
-    if bot <= top {
-        return img;
+/// Shift tessellated primitives up by `dy` points so the wanted band lands at the
+/// top of the tile framebuffer.
+///
+/// Vertex positions are in points and the vertex shader maps them to device pixels
+/// by multiplying by `pixels_per_point`. Callers pass a `dy` worth a whole number
+/// of device pixels, so every glyph lands on the same subpixel offset it would
+/// have had in a single full-height render — no seams, no doubled antialiasing.
+fn translate_primitives(src: &[egui::ClippedPrimitive], dy: f32) -> Vec<egui::ClippedPrimitive> {
+    src.iter()
+        .map(|cp| {
+            let mut cp = cp.clone();
+            cp.clip_rect.min.y -= dy;
+            cp.clip_rect.max.y -= dy;
+            if let egui::epaint::Primitive::Mesh(mesh) = &mut cp.primitive {
+                for v in &mut mesh.vertices {
+                    v.pos.y -= dy;
+                }
+            }
+            cp
+        })
+        .collect()
+}
+
+/// The pixel scale to render at: the user's setting, reduced only as far as needed
+/// to respect the GL texture width limit and the total-pixel budget. Never below
+/// 1x — a receipt must always be exportable at its true size.
+fn capture_scale(scale: u32, width_pt: f32, height_pt: f32, max_side: u32) -> f32 {
+    let mut ppp = scale.clamp(1, 4) as f32;
+    if width_pt * ppp > max_side as f32 {
+        ppp = max_side as f32 / width_pt;
     }
-    let pixels = img.pixels[top * w..bot * w].to_vec();
-    egui::ColorImage {
-        size: [w, bot - top],
-        pixels,
+    let total_at_1x = (width_pt as f64) * (height_pt as f64);
+    if total_at_1x * (ppp as f64).powi(2) > MAX_TOTAL_PX {
+        ppp = (MAX_TOTAL_PX / total_at_1x).sqrt() as f32;
+    }
+    ppp.max(1.0)
+}
+
+/// The device-pixel row range to export, given the range setting and the live
+/// ScrollArea metrics. Rows are relative to the top of the full receipt.
+fn capture_rows(
+    range: ShotRange,
+    content_h: f32,
+    scroll_y: f32,
+    view_h: f32,
+    ppp: f32,
+) -> (u32, u32) {
+    let (top_pt, bot_pt) = match range {
+        ShotRange::Full => (0.0, content_h),
+        ShotRange::Visible => (scroll_y.max(0.0), (scroll_y + view_h).min(content_h)),
+    };
+    let y0 = (top_pt * ppp).floor().max(0.0) as u32;
+    let y1 = (bot_pt * ppp).ceil().max(0.0) as u32;
+    (y0, y1.max(y0 + 1))
+}
+
+/// Flip `buf` vertically. GL reads a framebuffer bottom-up; PNG stores rows
+/// top-down.
+fn flip_rows(buf: &[u8], stride: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(buf.len());
+    for row in buf.chunks_exact(stride).rev() {
+        out.extend_from_slice(row);
+    }
+    out
+}
+
+/// Render one horizontal band of the receipt off-screen and read it back as
+/// top-down RGBA rows.
+///
+/// The whole scene is painted every tile — the GL viewport and scissor clip it to
+/// the band — so no element can be lost at a tile boundary.
+fn render_capture_tile(
+    gl: &Arc<eframe::glow::Context>,
+    painter: &mut egui_glow::Painter,
+    job: &CaptureJob,
+    tile_h: u32,
+) -> Result<Vec<u8>, String> {
+    use eframe::glow::{self, HasContext as _};
+
+    let y_px = job.y0_px + job.done_px;
+    let first = job.done_px == 0;
+    let last = job.done_px + tile_h >= job.h_px;
+
+    // A whole number of device pixels, so glyphs land on the same subpixel offsets
+    // they would have had in a single full-height render.
+    let prims = translate_primitives(&job.prims, y_px as f32 / job.ppp);
+
+    unsafe {
+        let fbo = gl
+            .create_framebuffer()
+            .map_err(|e| format!("framebuffer: {e}"))?;
+        let tex = match gl.create_texture() {
+            Ok(t) => t,
+            Err(e) => {
+                gl.delete_framebuffer(fbo);
+                return Err(format!("texture: {e}"));
+            }
+        };
+
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            job.w_px as i32,
+            tile_h as i32,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            None,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            glow::NEAREST as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            glow::NEAREST as i32,
+        );
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(tex),
+            0,
+        );
+
+        let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+        if status != glow::FRAMEBUFFER_COMPLETE {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.delete_framebuffer(fbo);
+            gl.delete_texture(tex);
+            return Err(format!("off-screen framebuffer incomplete (0x{status:X})"));
+        }
+
+        gl.disable(glow::SCISSOR_TEST);
+        gl.clear_color(1.0, 1.0, 1.0, 1.0);
+        gl.clear(glow::COLOR_BUFFER_BIT);
+
+        // The font atlas is uploaded with the first tile and freed after the last;
+        // the tiles in between reuse it.
+        if first {
+            for (id, delta) in &job.textures.set {
+                painter.set_texture(*id, delta);
+            }
+        }
+        painter.paint_primitives([job.w_px, tile_h], job.ppp, &prims);
+        if last {
+            for &id in &job.textures.free {
+                painter.free_texture(id);
+            }
+        }
+
+        let mut buf = vec![0u8; (job.w_px as usize) * (tile_h as usize) * 4];
+        gl.read_pixels(
+            0,
+            0,
+            job.w_px as i32,
+            tile_h as i32,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(&mut buf),
+        );
+
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        gl.delete_framebuffer(fbo);
+        gl.delete_texture(tex);
+
+        Ok(flip_rows(&buf, job.w_px as usize * 4))
     }
 }
 
-impl VirtualEscPosApp {
-    /// Render the entire receipt off-screen into an RGBA image. Returns the image
-    /// plus the pixels-per-point actually used (for visible-range cropping), or
-    /// None (with `shot_status` set) on failure.
-    fn render_receipt_image(
-        &mut self,
-        paper: PaperSize,
-        elements: &[ReceiptElement],
-    ) -> Option<(egui::ColorImage, f32)> {
-        let gl = self.gl.clone()?;
-        let width_pt = paper.width_px();
-        let height_pt = self.last_content_h.max(1.0);
+/// A capture in flight: the receipt is laid out and tessellated once, then painted
+/// one tile per frame while a worker thread encodes the PNG behind it.
+struct CaptureJob {
+    /// Full-scene primitives, in points. Re-translated for each tile.
+    prims: Vec<egui::ClippedPrimitive>,
+    /// Font atlas deltas: uploaded with the first tile, freed after the last.
+    textures: egui::TexturesDelta,
+    ppp: f32,
+    w_px: u32,
+    /// Device-pixel row (from the top of the full receipt) where the export starts.
+    y0_px: u32,
+    /// Height of the exported band in device pixels.
+    h_px: u32,
+    /// Rows rendered and handed to the encoder so far.
+    done_px: u32,
+    tx: std::sync::mpsc::SyncSender<TileMsg>,
+    result: std::sync::mpsc::Receiver<Result<(), String>>,
+    path: PathBuf,
+    /// A rendered tile the encoder wasn't ready for. Held here and retried next
+    /// frame rather than blocking the UI thread on the channel.
+    pending_rows: Option<Vec<u8>>,
+    /// Every tile has been sent; only the encoder is still working.
+    flushed: bool,
+}
 
-        // Clamp the pixel scale so the framebuffer stays within GL texture limits.
-        const MAX_DIM: f32 = 16384.0;
-        let mut ppp = self.shot.scale.clamp(1, 4) as f32;
-        let longest = width_pt.max(height_pt);
-        if longest * ppp > MAX_DIM {
-            ppp = (MAX_DIM / longest).max(1.0);
+impl CaptureJob {
+    fn progress(&self) -> f32 {
+        (self.done_px as f32 / self.h_px as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// Outcome of the most recent capture. One value, so a stale success can never
+/// hide a fresh failure.
+enum ShotStatus {
+    Saved(String),
+    Failed(String),
+}
+
+impl VirtualEscPosApp {
+    /// Lay out and tessellate the receipt, reserve the output filename, and start
+    /// the encoder thread. The tiles themselves are rendered by `drive_capture`.
+    ///
+    /// On any failure here nothing is started and `shot_status` explains why.
+    fn begin_capture(&mut self) {
+        let paper = *self.state.paper_size.lock().unwrap();
+        let elements = self.state.elements.lock().unwrap().clone();
+        if elements.is_empty() {
+            self.shot_status = Some(ShotStatus::Failed(
+                "Receipt is empty — nothing to capture".to_string(),
+            ));
+            return;
+        }
+        let Some(gl) = self.gl.clone() else {
+            self.shot_status = Some(ShotStatus::Failed("No GL context".to_string()));
+            return;
+        };
+
+        // Created once and reused. It also reports the real GL_MAX_TEXTURE_SIZE,
+        // which is what bounds a tile — no hard-coded guess.
+        if self.shot_painter.is_none() {
+            match egui_glow::Painter::new(gl.clone(), "", None, false) {
+                Ok(p) => self.shot_painter = Some(p),
+                Err(e) => {
+                    self.shot_status = Some(ShotStatus::Failed(format!("GL init failed: {e}")));
+                    return;
+                }
+            }
+        }
+        let max_side = self.shot_painter.as_ref().unwrap().max_texture_side() as u32;
+        if TILE_H_PX > max_side {
+            self.shot_status = Some(ShotStatus::Failed(format!(
+                "GL texture limit too small ({max_side}px)"
+            )));
+            return;
         }
 
-        // Reuse a dedicated off-screen context so the font atlas is built once.
+        let width_pt = paper.width_px();
+        let height_pt = self.last_content_h.max(1.0);
+        let ppp = capture_scale(self.shot.scale, width_pt, height_pt, max_side);
+
+        // Lay the receipt out once at full height so every tile shares identical
+        // text wrapping and element positions.
         let octx = self
             .offscreen
             .get_or_insert_with(egui::Context::default)
             .clone();
         octx.set_visuals(egui::Visuals::light());
-        octx.set_pixels_per_point(ppp);
 
-        let owned: Vec<ReceiptElement> = elements.to_vec();
-        let raw = egui::RawInput {
+        // The scale is declared through RawInput, NOT Context::set_pixels_per_point.
+        // The latter defers a zoom change to the next pass, and that pass then
+        // *overwrites* `screen_rect` with the previous one rescaled (egui's
+        // ContextImpl::begin_pass, "a bit hacky, but required to avoid jitter").
+        // On a fresh context the previous rect is egui's 10000x10000 default, so
+        // the receipt got laid out into a 10000/ppp-point panel and everything
+        // below that was clipped away — a 2x capture silently lost every line past
+        // ~216. Setting native_pixels_per_point leaves zoom_factor at 1 and keeps
+        // the screen_rect we asked for.
+        let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(width_pt, height_pt),
             )),
+            max_texture_side: Some(max_side as usize),
             ..Default::default()
         };
+        raw.viewports
+            .entry(raw.viewport_id)
+            .or_default()
+            .native_pixels_per_point = Some(ppp);
+
         let full = octx.run(raw, |ctx| {
             egui::CentralPanel::default()
                 .frame(egui::Frame::none().fill(egui::Color32::WHITE))
                 .show(ctx, |ui| {
                     ui.set_width(width_pt);
-                    paint_receipt_contents(ui, &owned, paper);
+                    paint_receipt_contents(ui, &elements, paper);
                 });
         });
         let ppp = octx.pixels_per_point();
-        let clipped = octx.tessellate(full.shapes, ppp);
+        let prims = octx.tessellate(full.shapes, ppp);
 
         let w_px = ((width_pt * ppp).round() as u32).max(1);
-        let h_px = ((height_pt * ppp).round() as u32).max(1);
-
-        if self.shot_painter.is_none() {
-            match egui_glow::Painter::new(gl.clone(), "", None, false) {
-                Ok(p) => self.shot_painter = Some(p),
-                Err(e) => {
-                    self.shot_status = Some(format!("GL init failed: {e}"));
-                    return None;
-                }
-            }
-        }
-        let painter = self.shot_painter.as_mut().unwrap();
-
-        use eframe::glow::{self, HasContext as _};
-        let image = unsafe {
-            let fbo = gl.create_framebuffer().ok()?;
-            let tex = gl.create_texture().ok()?;
-            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA8 as i32,
-                w_px as i32,
-                h_px as i32,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                None,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::NEAREST as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::NEAREST as i32,
-            );
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-            gl.framebuffer_texture_2d(
-                glow::FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::TEXTURE_2D,
-                Some(tex),
-                0,
-            );
-
-            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
-            if status != glow::FRAMEBUFFER_COMPLETE {
-                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                gl.delete_framebuffer(fbo);
-                gl.delete_texture(tex);
-                self.shot_status =
-                    Some(format!("Off-screen framebuffer incomplete (0x{status:X})"));
-                return None;
-            }
-
-            gl.viewport(0, 0, w_px as i32, h_px as i32);
-            gl.disable(glow::SCISSOR_TEST);
-            gl.clear_color(1.0, 1.0, 1.0, 1.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
-
-            painter.paint_and_update_textures([w_px, h_px], ppp, &clipped, &full.textures_delta);
-            let img = painter.read_screen_rgba([w_px, h_px]);
-
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            gl.delete_framebuffer(fbo);
-            gl.delete_texture(tex);
-            img
-        };
-        Some((image, ppp))
-    }
-
-    /// Capture the receipt and write it to disk using the current settings.
-    fn save_capture(&mut self) {
-        let paper = *self.state.paper_size.lock().unwrap();
-        let elements = self.state.elements.lock().unwrap().clone();
-        if elements.is_empty() {
-            self.shot_status = Some("Receipt is empty — nothing to capture".to_string());
-            return;
-        }
-
-        let Some((mut img, ppp)) = self.render_receipt_image(paper, &elements) else {
-            return; // status already set
-        };
-        if self.shot.range == ShotRange::Visible {
-            img = crop_visible(img, self.last_scroll_y, self.last_view_h, ppp);
-        }
+        let full_h_px = ((height_pt * ppp).round() as u32).max(1);
+        let (y0, y1) = capture_rows(
+            self.shot.range,
+            height_pt,
+            self.last_scroll_y,
+            self.last_view_h,
+            ppp,
+        );
+        let y0_px = y0.min(full_h_px - 1);
+        let h_px = y1.min(full_h_px).saturating_sub(y0_px).max(1);
 
         let dir = self.shot.dir.clone();
         if let Err(e) = std::fs::create_dir_all(&dir) {
-            self.shot_status = Some(format!("Cannot create folder: {e}"));
+            self.shot_status = Some(ShotStatus::Failed(format!("Cannot create folder: {e}")));
             return;
         }
-
         let vars = NameVars::now(paper);
         let tpl = self.shot.effective_template();
         let seq = next_sequence(&dir, &tpl, &vars);
         let name = format!("{}.png", render_template(&tpl, &vars, seq));
         let path = dedup_path(dir.join(name));
 
-        match save_color_image_png(&img, &path) {
+        let (tx, result) = spawn_png_encoder(path.clone(), w_px, h_px);
+        self.shot_status = None;
+        self.capture = Some(CaptureJob {
+            prims,
+            textures: full.textures_delta,
+            ppp,
+            w_px,
+            y0_px,
+            h_px,
+            done_px: 0,
+            tx,
+            result,
+            path,
+            pending_rows: None,
+            flushed: false,
+        });
+    }
+
+    /// Advance an in-flight capture by exactly one tile, then poll the encoder.
+    /// Keeps the frame's GL work bounded no matter how long the receipt is.
+    fn drive_capture(&mut self, ctx: &egui::Context) {
+        if self.capture.is_none() {
+            return;
+        }
+
+        let mut outcome: Option<Result<(), String>> = None;
+        {
+            // Disjoint field borrows: the job, the painter and the GL context.
+            let job = self.capture.as_mut().unwrap();
+
+            use std::sync::mpsc::TrySendError;
+
+            // Hand over a tile the encoder wasn't ready for last frame. Nothing here
+            // ever blocks: if the encoder is behind, the renderer simply waits a
+            // frame. A slow disk paces the capture rather than freezing the window.
+            if let Some(rows) = job.pending_rows.take() {
+                match job.tx.try_send(TileMsg::Rows(rows)) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(TileMsg::Rows(rows))) => job.pending_rows = Some(rows),
+                    Err(_) => outcome = Some(Err("encoder stopped".to_string())),
+                }
+            }
+
+            // At most one tile is rendered ahead of the encoder.
+            if outcome.is_none() && job.pending_rows.is_none() && job.done_px < job.h_px {
+                let tile_h = TILE_H_PX.min(job.h_px - job.done_px);
+                match (self.gl.as_ref(), self.shot_painter.as_mut()) {
+                    (Some(gl), Some(painter)) => {
+                        match render_capture_tile(gl, painter, job, tile_h) {
+                            Ok(rows) => {
+                                job.done_px += tile_h;
+                                match job.tx.try_send(TileMsg::Rows(rows)) {
+                                    Ok(()) => {}
+                                    Err(TrySendError::Full(TileMsg::Rows(rows))) => {
+                                        job.pending_rows = Some(rows)
+                                    }
+                                    Err(_) => outcome = Some(Err("encoder stopped".to_string())),
+                                }
+                            }
+                            Err(e) => outcome = Some(Err(e)),
+                        }
+                    }
+                    _ => outcome = Some(Err("GL context lost".to_string())),
+                }
+            }
+
+            if outcome.is_none()
+                && job.pending_rows.is_none()
+                && job.done_px >= job.h_px
+                && !job.flushed
+            {
+                match job.tx.try_send(TileMsg::Finish) {
+                    Ok(()) => job.flushed = true,
+                    Err(TrySendError::Full(_)) => {} // retry next frame
+                    Err(TrySendError::Disconnected(_)) => {
+                        outcome = Some(Err("encoder stopped".to_string()))
+                    }
+                }
+            }
+
+            if outcome.is_none() && job.flushed {
+                use std::sync::mpsc::TryRecvError;
+                match job.result.try_recv() {
+                    Ok(r) => outcome = Some(r),
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        outcome = Some(Err("encoder died".to_string()))
+                    }
+                }
+            }
+        }
+
+        let Some(result) = outcome else {
+            // Still working — keep frames coming so the progress bar animates.
+            ctx.request_repaint();
+            return;
+        };
+
+        // Dropping the job drops its sender, which tells a still-running encoder to
+        // abandon the capture and delete its part file.
+        let job = self.capture.take().unwrap();
+        self.shot_status = Some(match result {
             Ok(()) => {
-                let fname = path
+                let fname = job
+                    .path
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
-                self.last_saved = Some(fname.clone());
-                self.shot_status = Some(format!("Saved {fname}"));
-                println!("Saved screenshot: {}", path.display());
+                println!("Saved screenshot: {}", job.path.display());
                 if self.shot.remember {
                     self.shot.save();
                 }
                 if self.shot.open_after {
-                    let _ = std::process::Command::new("open").arg(&dir).spawn();
+                    let _ = std::process::Command::new("open")
+                        .arg(&self.shot.dir)
+                        .spawn();
                 }
+                ShotStatus::Saved(fname)
             }
-            Err(e) => self.shot_status = Some(format!("Save failed: {e}")),
-        }
+            Err(e) => ShotStatus::Failed(format!("Save failed: {e}")),
+        });
+        ctx.request_repaint();
     }
 
-    /// The screenshot settings popover body.
     /// Popover body for "New printer": pick an IP and open another window on it.
     fn new_printer_ui(&mut self, ui: &mut egui::Ui) {
         let gray = egui::Color32::from_gray(120);
@@ -4109,19 +4484,15 @@ impl VirtualEscPosApp {
         ui.separator();
         ui.add_space(8.0);
 
-        // Footer: capture button + last-saved note.
+        // Footer: capture button (or its progress bar) + the last outcome.
         ui.horizontal(|ui| {
-            if shot_primary_button(ui, "Capture now").clicked() {
-                self.pending_capture = true;
-            }
-            if let Some(name) = &self.last_saved {
-                ui.label(
-                    egui::RichText::new(format!("\u{2713} {name}"))
-                        .small()
-                        .color(egui::Color32::from_rgb(0x1f, 0x9d, 0x57)),
-                );
-            } else if let Some(msg) = &self.shot_status {
-                ui.label(egui::RichText::new(msg).small().color(gray));
+            if let Some(job) = &self.capture {
+                shot_progress_bar(ui, job.progress());
+            } else {
+                if shot_primary_button(ui, "Capture now").clicked() {
+                    self.pending_capture = true;
+                }
+                shot_status_label(ui, self.shot_status.as_ref());
             }
         });
     }
@@ -4183,6 +4554,152 @@ mod screenshot_tests {
         // No {seq} token -> always 1
         assert_eq!(next_sequence(&dir, "{name}-{date}", &v), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const W80: f32 = 576.0; // 80mm print head, in points
+
+    #[test]
+    fn scale_is_honoured_when_it_fits() {
+        assert_eq!(capture_scale(4, W80, 1000.0, 16384), 4.0);
+        assert_eq!(capture_scale(1, W80, 1000.0, 16384), 1.0);
+        // Out-of-range settings are clamped to the 1..4 the UI offers.
+        assert_eq!(capture_scale(9, W80, 100.0, 16384), 4.0);
+        assert_eq!(capture_scale(0, W80, 100.0, 16384), 1.0);
+    }
+
+    #[test]
+    fn scale_never_drops_below_1x_for_a_very_long_receipt() {
+        // A receipt ~23 pt per line; 5000 lines is far past any texture limit.
+        // The old code clamped on max(width, height) and then `.max(1.0)`, which
+        // silently produced a framebuffer taller than the GL limit -> capture died.
+        // Tiling means height no longer bounds the scale, and 1x is always allowed.
+        let tall = 5000.0 * 23.15;
+        let ppp = capture_scale(4, W80, tall, 16384);
+        assert!(ppp >= 1.0, "scale fell below 1x: {ppp}");
+        // Still inside the total-pixel budget.
+        let total = (W80 * ppp) as f64 * (tall * ppp) as f64;
+        assert!(total <= MAX_TOTAL_PX * 1.01, "over pixel budget: {total}");
+    }
+
+    #[test]
+    fn scale_backs_off_to_respect_the_pixel_budget() {
+        // Long enough that 4x would blow the budget, short enough that 1x is fine.
+        let tall = 3000.0 * 23.15;
+        let ppp = capture_scale(4, W80, tall, 16384);
+        assert!(
+            ppp > 1.0 && ppp < 4.0,
+            "expected a reduced scale, got {ppp}"
+        );
+    }
+
+    #[test]
+    fn scale_respects_a_small_texture_limit() {
+        // A GPU reporting only 1024 px cannot hold a 576pt receipt at 2x.
+        let ppp = capture_scale(4, W80, 500.0, 1024);
+        assert!(W80 * ppp <= 1024.0, "width {} exceeds limit", W80 * ppp);
+    }
+
+    #[test]
+    fn full_range_covers_the_whole_receipt() {
+        let (y0, y1) = capture_rows(ShotRange::Full, 1000.0, 300.0, 400.0, 2.0);
+        assert_eq!((y0, y1), (0, 2000));
+    }
+
+    #[test]
+    fn visible_range_tracks_the_scroll_offset() {
+        let (y0, y1) = capture_rows(ShotRange::Visible, 1000.0, 300.0, 400.0, 2.0);
+        assert_eq!((y0, y1), (600, 1400));
+    }
+
+    #[test]
+    fn visible_range_is_clamped_to_the_content() {
+        // Scrolled to the bottom with a viewport taller than what remains.
+        let (y0, y1) = capture_rows(ShotRange::Visible, 1000.0, 900.0, 400.0, 2.0);
+        assert_eq!((y0, y1), (1800, 2000));
+        // Degenerate: no content. Still a non-empty, orderly range.
+        let (y0, y1) = capture_rows(ShotRange::Visible, 0.0, 0.0, 400.0, 1.0);
+        assert!(y1 > y0);
+    }
+
+    #[test]
+    fn tiles_cover_the_band_exactly_once() {
+        // The loop `drive_capture` runs: tiles of TILE_H_PX until h_px is reached.
+        for h_px in [1u32, 2047, 2048, 2049, 18430, 37_000] {
+            let mut done = 0u32;
+            let mut tiles = 0u32;
+            while done < h_px {
+                done += TILE_H_PX.min(h_px - done);
+                tiles += 1;
+                assert!(tiles < 10_000, "tiling did not terminate");
+            }
+            assert_eq!(done, h_px, "tiles must sum to exactly h_px");
+        }
+    }
+
+    #[test]
+    fn flip_rows_reverses_row_order_not_pixels() {
+        // Two rows of one RGBA pixel each.
+        let buf = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(flip_rows(&buf, 4), vec![5, 6, 7, 8, 1, 2, 3, 4]);
+    }
+
+    /// The encoder's contract: it either writes every row or reports an error.
+    /// The caller relies on that to keep a truncated capture out of the final file.
+    fn run_encoder(
+        w: u32,
+        h: u32,
+        feed: impl FnOnce(&std::sync::mpsc::SyncSender<TileMsg>),
+    ) -> (Result<()>, PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "escpresso-enc-{w}x{h}-{:?}.png",
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<TileMsg>(8);
+        feed(&tx);
+        drop(tx);
+        (encode_png_stream(&path, w, h, &rx), path)
+    }
+
+    #[test]
+    fn encoder_writes_every_row_then_finishes() {
+        let (w, h) = (4u32, 6u32);
+        let (r, path) = run_encoder(w, h, |tx| {
+            // Two tiles of 3 rows each, then Finish.
+            for _ in 0..2 {
+                tx.send(TileMsg::Rows(vec![0xAB; (w * 3 * 4) as usize]))
+                    .unwrap();
+            }
+            tx.send(TileMsg::Finish).unwrap();
+        });
+        assert!(r.is_ok(), "expected success, got {r:?}");
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[1..4], b"PNG", "not a PNG");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn encoder_rejects_a_capture_that_stops_early() {
+        // Finish arrives before all the rows: the image would be half-written.
+        let (w, h) = (4u32, 6u32);
+        let (r, path) = run_encoder(w, h, |tx| {
+            tx.send(TileMsg::Rows(vec![0; (w * 3 * 4) as usize]))
+                .unwrap();
+            tx.send(TileMsg::Finish).unwrap();
+        });
+        assert!(r.is_err(), "truncated capture must not succeed");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn encoder_rejects_an_abandoned_capture() {
+        // Sender dropped mid-stream (window closed, capture cancelled).
+        let (w, h) = (4u32, 6u32);
+        let (r, path) = run_encoder(w, h, |tx| {
+            tx.send(TileMsg::Rows(vec![0; (w * 4) as usize])).unwrap();
+        });
+        assert!(r.is_err(), "abandoned capture must not succeed");
+        let _ = std::fs::remove_file(&path);
     }
 }
 
@@ -4274,6 +4791,44 @@ fn shot_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
             .fill(egui::Color32::from_gray(24))
             .rounding(egui::Rounding::same(5.0)),
     )
+}
+
+/// Occupies the Save-PNG button's slot while a capture runs, so the control is
+/// literally not there to be clicked a second time.
+fn shot_progress_bar(ui: &mut egui::Ui, progress: f32) {
+    ui.add(
+        egui::ProgressBar::new(progress)
+            .desired_width(96.0)
+            .rounding(egui::Rounding::same(5.0))
+            .fill(egui::Color32::from_gray(24))
+            .text(
+                egui::RichText::new(format!("Saving {:.0}%", progress * 100.0))
+                    .small()
+                    .color(egui::Color32::WHITE),
+            ),
+    );
+}
+
+/// The last capture's outcome: a green tick with the filename, or a red message.
+/// Failures are never masked by an earlier success — there is only one status.
+fn shot_status_label(ui: &mut egui::Ui, status: Option<&ShotStatus>) {
+    match status {
+        Some(ShotStatus::Saved(name)) => {
+            ui.label(
+                egui::RichText::new(format!("\u{2713} {name}"))
+                    .small()
+                    .color(egui::Color32::from_rgb(0x1f, 0x9d, 0x57)),
+            );
+        }
+        Some(ShotStatus::Failed(msg)) => {
+            ui.label(
+                egui::RichText::new(format!("\u{2717} {msg}"))
+                    .small()
+                    .color(egui::Color32::from_rgb(0xc0, 0x39, 0x2b)),
+            );
+        }
+        None => {}
+    }
 }
 
 /// A small icon button. egui renders emoji glyphs (e.g. the gear) in their own

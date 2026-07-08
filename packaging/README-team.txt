@@ -17,7 +17,7 @@ INSTALL
 USE ONE PRINTER
 ---------------
   The title bar shows the app version and this Mac's address, e.g.
-  "... v0.1.2 — 192.168.0.104:9100". The toolbar status line shows the same
+  "... v0.1.3 — 192.168.0.104:9100". The toolbar status line shows the same
   version and address. On the POS, add a LAN printer with that IP and port 9100.
   Print a receipt / kitchen docket -> it appears in the window instantly.
 
@@ -32,6 +32,22 @@ USE MULTIPLE PRINTERS
   Repeat for more. Closing a printer window removes its IP again (you may be
   asked for your password) so jobs never go to a closed printer; any leftover
   IPs also clear when the Mac restarts.
+
+SAVE A RECEIPT AS PNG
+---------------------
+  Click "Save PNG" in the toolbar, or press Cmd+S. The whole receipt is saved,
+  however long it is — not just the part you can see.
+
+  While it saves, the button turns into a progress bar and the window stays
+  usable. You cannot start a second save until the first finishes, so repeated
+  clicking never produces a pile of duplicate files. When it is done the file
+  name appears next to the button, in green; if something went wrong, a red
+  message says what.
+
+  The gear button opens the settings: which folder to save to, how to name the
+  files, image scale (1x-4x), and whether to save the whole receipt or only the
+  visible part. Very long receipts may be saved at a smaller scale than asked
+  for, to keep the image a sane size.
 
 IF NOTHING PRINTS
 -----------------

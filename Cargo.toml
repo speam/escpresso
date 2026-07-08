@@ -1,6 +1,6 @@
 [package]
 name = "escpresso"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Virtual ESC/POS thermal receipt printer emulator with GUI preview"
 license = "MIT"
@@ -28,7 +28,9 @@ encoding_rs = "0.8"
 qrcode = "0.14"
 codepage-437 = "0.1"
 objc = "0.2"
-# Screenshot export: off-screen render -> PNG, native folder picker, local timestamps
-image = { version = "0.25", default-features = false, features = ["png"] }
+# Screenshot export: off-screen render -> PNG, native folder picker, local timestamps.
+# `png` directly (not `image`) so tiles can be streamed row-by-row into the file
+# instead of buffering the whole receipt in RAM.
+png = "0.18"
 rfd = "0.15"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
